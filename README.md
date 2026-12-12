@@ -1,0 +1,42 @@
+# EntityLocker Platform
+
+Production-oriented modular monolith for enterprise Verifiable Credentials.
+
+## Production startup
+
+1. Copy `.env.example` to `.env` and replace every placeholder secret.
+2. Start infrastructure:
+   ```bash
+   docker compose up -d postgres redis rabbitmq
+   ```
+3. Generate and migrate the database:
+   ```bash
+   npm install
+   npm run prisma:generate
+   npm run prisma:migrate
+   ```
+4. Run verification:
+   ```bash
+   npm run typecheck
+   npm test
+   npm run build
+   ```
+5. Start the API:
+   ```bash
+   npm start
+   ```
+
+## Endpoints
+
+- `GET /health/live` - process liveness
+- `GET /health/ready` - PostgreSQL and Redis readiness
+- `GET /v2/cnonce` - issue a replay nonce
+- `POST /v2/presentations/verify` - verify a presentation (OIDC/DPoP bearer required)
+- `POST /v2/keys` - generate an active envelope key (OIDC/DPoP bearer required)
+- `POST /v2/signing-policy/evaluate` - evaluate a DSA policy (OIDC/DPoP bearer required)
+- `GET /.well-known/did.json` - public DID document
+
+## Security configuration
+
+Production startup fails when required secrets or master keys are missing or malformed. `OIDC_JWKS_URI` must point to the issuer JWKS endpoint. PostgreSQL and Redis are mandatory readiness dependencies.
+# Etvc
