@@ -39,6 +39,17 @@ Production-oriented modular monolith for enterprise Verifiable Credentials.
 - `POST /v1/presentations/verify` - verify legacy VC 1.1 credentials
 - `POST /v1/presentations/exchange` - DIF Presentation Exchange for V1 clients
 - `POST /v2/presentation-definition/reject` - apply strict or negotiate-fallback version policy
+- `POST /v2/vci/offers` - create OpenID4VCI pre-authorized credential offers
+- `POST /v2/vci/token` - consume one-time pre-authorized grants
+- `POST /v2/vp/dcql/request` - create DCQL/`direct_post.jwt` presentation sessions
+- `POST /v2/vp/dcql/consume` - consume nonce-audience-bound presentation sessions
+- `POST /v2/status/merkle/prove` - generate RFC 9162 Merkle inclusion proofs
+- `POST /v2/status/bbs/disclose` - create BBS selective-disclosure proofs
+- `POST /v2/offline/sobe/create` - create a 24-hour authenticated SOBE-V2 bundle
+- `POST /v2/offline/sobe/verify` - verify an offline SOBE-V2 bundle
+- `POST /v2/profiles/mdoc-cose/issue` - create P-256 COSE_Sign1 mso_mdoc credentials
+- `POST /v2/profiles/mdoc-cose/verify` - verify P-256 COSE_Sign1 mso_mdoc credentials
+- `POST /v2/vault/certificates/verify-chain` - validate certificate-chain issuer linkage and validity
 
 ## Security configuration
 

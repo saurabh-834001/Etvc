@@ -28,6 +28,14 @@ import rabbitMqPlugin from './plugins/rabbitmq.js';
 import { DidResolverService } from './modules/edge-gateway/services/did-resolver.service.js';
 import { CredentialProfileService } from './modules/key-management/services/credential-profile.service.js';
 import { HybridPqKmsService } from './modules/key-management/services/hybrid-pq-kms.service.js';
+import { OpenId4VciService } from './modules/issuer-status/services/openid4vci.service.js';
+import { OpenId4VpSessionService } from './modules/edge-gateway/services/openid4vp-session.service.js';
+import { Rfc9162MerkleService } from './modules/issuer-status/services/rfc9162-merkle.service.js';
+import { BbsStatusService } from './modules/issuer-status/services/bbs-status.service.js';
+import { SobeV2Service } from './modules/issuer-status/services/sobe-v2.service.js';
+import { DidHardeningService } from './modules/edge-gateway/services/did-hardening.service.js';
+import { MdocCoseService } from './modules/key-management/services/mdoc-cose.service.js';
+import { CertificateChainService } from './modules/vault-observability/services/certificate-chain.service.js';
 import { V1CredentialService } from './modules/issuer-status/services/v1-credential.service.js';
 import { V1V2NegotiationService } from './modules/edge-gateway/services/v1-v2-negotiation.service.js';
 
@@ -91,6 +99,14 @@ const credentialProfiles = new CredentialProfileService();
 const hybridPqKms = new HybridPqKmsService(env.kmsMasterKeyHex);
 const requestMetrics = { total: 0, status: new Map<string, number>(), latencyMsTotal: 0 };
 const credentialIssuance = new CredentialIssuanceService(prisma);
+const openId4Vci = new OpenId4VciService(prisma);
+const openId4Vp = new OpenId4VpSessionService(prisma);
+const rfc9162Merkle = new Rfc9162MerkleService();
+const bbsStatus = new BbsStatusService();
+const sobe = new SobeV2Service(env.kmsMasterKeyHex);
+const didHardening = new DidHardeningService();
+const mdocCose = new MdocCoseService();
+const certificateChain = new CertificateChainService();
 const v1Credential = new V1CredentialService();
 const versionNegotiation = new V1V2NegotiationService();
 
@@ -181,6 +197,86 @@ app.post('/v2/presentation-definition/reject', async (request, reply) => {
     return reply.status(406).send({ error: 'NOT_ACCEPTABLE', code: 'STRICT_CROSS_VERSION_FEATURE_REJECTED' });
   }
   return reply.status(200).send({ effectiveVersion: negotiated.effectiveVersion });
+});
+
+app.post('/v2/vci/offers', { preHandler: app.authenticateToken }, async (request, reply) => {
+  const body = request.body as { credentialIssuer?: string; credentialConfigurationId?: string; subjectDid?: string; txCode?: string; ttlSeconds?: number };
+  if (!body.credentialIssuer || !body.credentialConfigurationId || !body.subjectDid) return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'MISSING_CREDENTIAL_OFFER_PARAMETERS' });
+  try { return await openId4Vci.createOffer(body as { credentialIssuer: string; credentialConfigurationId: string; subjectDid: string; txCode?: string; ttlSeconds?: number }); } catch (error) { return reply.status(400).send({ error: 'INVALID_REQUEST', code: error instanceof Error ? error.message : 'INVALID_CREDENTIAL_OFFER' }); }
+});
+
+app.post('/v2/vci/token', { preHandler: app.authenticateToken }, async (request, reply) => {
+  const body = request.body as { preAuthorizedCode?: string; txCode?: string };
+  if (!body.preAuthorizedCode) return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'MISSING_PRE_AUTHORIZED_CODE' });
+  try { return await openId4Vci.exchange(body.preAuthorizedCode, body.txCode); } catch (error) { return reply.status(400).send({ error: 'INVALID_GRANT', code: error instanceof Error ? error.message : 'INVALID_PRE_AUTHORIZED_CODE' }); }
+});
+
+app.post('/v2/vp/dcql/request', { preHandler: app.authenticateToken }, async (request, reply) => {
+  const body = request.body as { clientId?: string; audience?: string; dcqlQuery?: { credentials: Array<{ id: string; format: string; meta?: Record<string, unknown>; claims?: Array<Record<string, unknown>> }> } };
+  if (!body.clientId || !body.audience || !body.dcqlQuery) return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'MISSING_DCQL_PARAMETERS' });
+  try { return await openId4Vp.create(body as { clientId: string; audience: string; dcqlQuery: { credentials: Array<{ id: string; format: string; meta?: Record<string, unknown>; claims?: Array<Record<string, unknown>> }> } }); } catch (error) { return reply.status(400).send({ error: 'INVALID_REQUEST', code: error instanceof Error ? error.message : 'INVALID_DCQL_REQUEST' }); }
+});
+
+app.post('/v2/vp/dcql/consume', { preHandler: app.authenticateToken }, async (request, reply) => {
+  const body = request.body as { requestUri?: string; nonce?: string; audience?: string };
+  if (!body.requestUri || !body.nonce || !body.audience) return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'MISSING_DIRECT_POST_JWT_PARAMETERS' });
+  try { return await openId4Vp.consume(body.requestUri, body.nonce, body.audience); } catch (error) { return reply.status(400).send({ error: 'INVALID_REQUEST', code: error instanceof Error ? error.message : 'INVALID_DIRECT_POST_JWT' }); }
+});
+
+app.post('/v2/status/merkle/prove', { preHandler: app.authenticateToken }, async (request, reply) => {
+  const body = request.body as { leaves?: string[]; index?: number };
+  if (!body.leaves?.length || !Number.isInteger(body.index)) return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'MISSING_MERKLE_PARAMETERS' });
+  try {
+    const built = rfc9162Merkle.build(body.leaves);
+    const proof = rfc9162Merkle.inclusionProof(body.leaves, body.index as number);
+    return { root: built.root, proof, leafIndex: body.index };
+  } catch (error) { return reply.status(400).send({ error: 'INVALID_REQUEST', code: error instanceof Error ? error.message : 'INVALID_MERKLE_REQUEST' }); }
+});
+
+app.post('/v2/status/bbs/disclose', { preHandler: app.authenticateToken }, async (request, reply) => {
+  const body = request.body as { messages?: string[]; disclosedIndexes?: number[]; nonce?: string };
+  if (!body.messages?.length || !body.disclosedIndexes?.length || !body.nonce) return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'MISSING_BBS_PARAMETERS' });
+  try {
+    const credential = await bbsStatus.issue(body.messages);
+    const proof = await bbsStatus.disclose(credential, body.disclosedIndexes, body.nonce);
+    return { proofBase64: Buffer.from(proof).toString('base64'), publicKeyBase64: Buffer.from(credential.publicKey).toString('base64') };
+  } catch (error) { return reply.status(400).send({ error: 'BBS_FAILED', code: error instanceof Error ? error.message : 'INVALID_BBS_REQUEST' }); }
+});
+
+app.post('/v2/profiles/mdoc-cose/issue', { preHandler: app.authenticateToken }, async (request, reply) => {
+  const body = request.body as { docType?: string; claims?: Record<string, unknown>; expiresAt?: string };
+  if (!body.docType || !body.claims || !body.expiresAt) return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'MISSING_MDOC_COSE_PARAMETERS' });
+  try { return await mdocCose.issue(body.docType, body.claims, body.expiresAt); } catch (error) { return reply.status(400).send({ error: 'ISSUANCE_FAILED', code: error instanceof Error ? error.message : 'INVALID_MDOC_COSE_REQUEST' }); }
+});
+
+app.post('/v2/vault/certificates/verify-chain', { preHandler: app.authenticateToken }, async (request, reply) => {
+  const body = request.body as { chainPem?: string[]; trustAnchorPem?: string };
+  if (!body.chainPem?.length || !body.trustAnchorPem) return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'MISSING_CERTIFICATE_CHAIN' });
+  return certificateChain.verifyChain(body.chainPem, body.trustAnchorPem);
+});
+
+app.post('/v2/profiles/mdoc-cose/verify', { preHandler: app.authenticateToken }, async (request, reply) => {
+  const body = request.body as { envelope?: { version: '1.0'; format: 'mso_mdoc'; docType: string; coseSign1Base64: string; payloadBase64: string }; publicKeyDerBase64?: string };
+  if (!body.envelope || !body.publicKeyDerBase64) return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'MISSING_MDOC_COSE_PARAMETERS' });
+  return mdocCose.verify(body.envelope, body.publicKeyDerBase64);
+});
+
+app.post('/v2/offline/sobe/create', { preHandler: app.authenticateToken }, async (request, reply) => {
+  const body = request.body as { credentials?: Record<string, unknown>[]; ttlHours?: number };
+  if (!body.credentials?.length) return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'MISSING_SOBE_CREDENTIALS' });
+  try { return sobe.create(body.credentials, body.ttlHours ?? 24); } catch (error) { return reply.status(400).send({ error: 'SOBE_FAILED', code: error instanceof Error ? error.message : 'INVALID_SOBE_REQUEST' }); }
+});
+
+app.post('/v2/offline/sobe/verify', { preHandler: app.authenticateToken }, async (request, reply) => {
+  const body = request.body as { envelope?: string };
+  if (!body.envelope) return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'MISSING_SOBE_ENVELOPE' });
+  return sobe.verify(body.envelope);
+});
+
+app.get('/v2/did/hardened', { preHandler: app.authenticateToken }, async (request, reply) => {
+  const { did } = request.query as { did?: string };
+  if (!did) return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'MISSING_DID' });
+  try { return await didHardening.inspect(did); } catch (error) { return reply.status(400).send({ error: 'INVALID_REQUEST', code: error instanceof Error ? error.message : 'INVALID_DID' }); }
 });
 
 app.get('/v2/did/resolve', { preHandler: app.authenticateToken }, async (request, reply) => {

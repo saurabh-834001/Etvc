@@ -15,6 +15,12 @@ import { CredentialProfileService } from '../src/modules/key-management/services
 import { HybridPqKmsService } from '../src/modules/key-management/services/hybrid-pq-kms.service.js';
 import { V1CredentialService } from '../src/modules/issuer-status/services/v1-credential.service.js';
 import { V1V2NegotiationService } from '../src/modules/edge-gateway/services/v1-v2-negotiation.service.js';
+import { OpenId4VciService } from '../src/modules/issuer-status/services/openid4vci.service.js';
+import { OpenId4VpSessionService } from '../src/modules/edge-gateway/services/openid4vp-session.service.js';
+import { Rfc9162MerkleService } from '../src/modules/issuer-status/services/rfc9162-merkle.service.js';
+import { BbsStatusService } from '../src/modules/issuer-status/services/bbs-status.service.js';
+import { SobeV2Service } from '../src/modules/issuer-status/services/sobe-v2.service.js';
+import { MdocCoseService } from '../src/modules/key-management/services/mdoc-cose.service.js';
 
 describe('EntityLocker C01-C07 invariants', () => {
   it('consumes c_nonce once', async () => {
@@ -179,6 +185,51 @@ describe('EntityLocker C01-C07 invariants', () => {
     const negotiation = new V1V2NegotiationService();
     expect(negotiation.resolve('strict', 'application/json', 'v2').effectiveVersion).toBe('v2');
     expect(negotiation.resolve('negotiate-fallback', 'application/json', 'v2').effectiveVersion).toBe('v1');
+  });
+
+  it('consumes an OpenID4VCI pre-authorized code once', async () => {
+    const vci = new OpenId4VciService();
+    const offer = await vci.createOffer({ credentialIssuer: 'did:web:issuer.example', credentialConfigurationId: 'EnterpriseRegistration', subjectDid: 'did:web:holder.example', txCode: '839201', ttlSeconds: 300 });
+    const code = offer.grants['urn:ietf:params:oauth:grant-type:pre-authorized_code']['pre-authorized_code'];
+    expect((await vci.exchange(code, '839201')).subjectDid).toBe('did:web:holder.example');
+    await expect(vci.exchange(code, '839201')).rejects.toThrow('CONSUMED');
+  });
+
+  it('consumes DCQL direct_post.jwt state only once', async () => {
+    const vp = new OpenId4VpSessionService();
+    const session = await vp.create({ clientId: 'sandbox-verifier', audience: 'did:web:verifier.example', dcqlQuery: { credentials: [{ id: 'enterprise', format: 'dc+sd-jwt' }] } });
+    expect((await vp.consume(session.requestUri, session.nonce, 'did:web:verifier.example')).credentials).toHaveLength(1);
+    await expect(vp.consume(session.requestUri, session.nonce, 'did:web:verifier.example')).rejects.toThrow('CONSUMED');
+  });
+
+  it('creates and verifies an RFC 9162 Merkle inclusion proof', () => {
+    const merkle = new Rfc9162MerkleService();
+    const leaves = ['credential-a', 'credential-b', 'credential-c'];
+    const built = merkle.build(leaves);
+    const proof = merkle.inclusionProof(leaves, 1);
+    expect(merkle.verifyInclusion('credential-b', 1, leaves.length, proof, built.root)).toBe(true);
+  });
+
+  it('creates and verifies a real BBS selective-disclosure proof', async () => {
+    const bbs = new BbsStatusService();
+    const credential = await bbs.issue(['entity:Aster Foundry', 'jurisdiction:IN', 'status:active']);
+    expect(await bbs.verify(credential)).toBe(true);
+    const proof = await bbs.disclose(credential, [0, 2], 'sandbox-audience-nonce');
+    expect(await bbs.verifyDisclosure(credential, proof, [0, 2], 'sandbox-audience-nonce')).toBe(true);
+  });
+
+  it('creates and verifies a P-256 COSE_Sign1 mdoc envelope', async () => {
+    const mdoc = new MdocCoseService();
+    const envelope = await mdoc.issue('org.entitylocker.enterprise', { registrationId: 'IN-123' }, new Date(Date.now() + 60_000).toISOString());
+    expect((await mdoc.verify(envelope, envelope.publicKeyBase64)).valid).toBe(true);
+  });
+
+  it('creates and verifies a 24-hour SOBE-V2 offline bundle', () => {
+    const sobe = new SobeV2Service('3'.repeat(64));
+    const created = sobe.create([{ '@context': ['https://www.w3.org/ns/credentials/v2'] }], 24);
+    const verified = sobe.verify(created.envelope);
+    expect(verified.valid).toBe(true);
+    expect(verified.credentials).toHaveLength(1);
   });
 
   it('requires both Ed25519 and ML-DSA-65 signatures', () => {
