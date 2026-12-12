@@ -1,0 +1,354 @@
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+enum KeyRole {
+  ASSERTION_METHOD
+  AUTHENTICATION
+  KEY_AGREEMENT
+}
+
+enum KeyFormatProfile {
+  DATA_INTEGRITY_LDP
+  SD_JWT_JOSE
+  MDOC_COSE
+}
+
+enum KeyLifecycleStatus {
+  ACTIVE
+  RETIRED
+  REVOKED
+}
+
+enum CredentialStatus {
+  ACTIVE
+  REVOKED
+  EXPIRED
+}
+
+enum DelegationStatus {
+  ACTIVE
+  REVOKED
+  EXPIRED
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXPIRED
+}
+
+enum IssuedCredentialStatus {
+  ACTIVE
+  REVOKED
+  SUSPENDED
+  ENTITY_INACTIVE_POST_ISSUANCE
+}
+
+enum FederationEntityType {
+  TRUST_ANCHOR
+  INTERMEDIATE
+  LEAF
+}
+
+enum FederationEntityStatus {
+  ACTIVE
+  SUSPENDED
+  REVOKED
+}
+
+enum CredentialCatalogStatus {
+  PROPOSED
+  SECURITY_LEGAL_REVIEW
+  GOVERNANCE_APPROVED
+  ACTIVE
+  DEPRECATED
+  RETIRED
+}
+
+enum IssuanceJobStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum VerificationJobStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum CertPurpose {
+  OIDC_SIGNING
+  MTLS_CLIENT
+  STATUTORY_ESIGN
+}
+
+enum CertStatus {
+  ACTIVE
+  REVOKED
+  EXPIRED
+}
+
+enum CeremonyStatus {
+  PENDING
+  APPROVED
+  EXECUTED
+  REJECTED
+}
+
+enum FunnelStage {
+  OFFER_CREATED
+  PRESENTATION_REQUESTED
+  VP_TOKEN_DELIVERED
+  VERIFICATION_COMPLETED
+  DECISION_COMMITTED
+}
+
+enum FunnelStatus {
+  SUCCESS
+  FAILED
+  DROPPED
+}
+
+model GatewayAuditEvent {
+  id String @id @default(uuid())
+  traceId String
+  actorSub String
+  eventType String
+  httpMethod String
+  routePath String
+  statusCode Int
+  metadataJson Json
+  createdAt DateTime @default(now())
+  @@index([traceId])
+}
+
+model ParAuthorizationSession {
+  requestUri String @id
+  clientId String
+  responseMode String
+  codeChallenge String
+  codeChallengeMethod String
+  nonce String
+  dcqlQueryJson Json?
+  expiresAt DateTime
+  consumedAt DateTime?
+  createdAt DateTime @default(now())
+}
+
+model CredentialCatalogEntry {
+  id String @id @default(uuid())
+  credentialConfigurationId String @unique
+  version String
+  status CredentialCatalogStatus @default(PROPOSED)
+  format String
+  schemaDefinition Json
+  parentConfigurationId String?
+  immutableHistoricalState Boolean @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model FederationTrustRegistryEntry {
+  id String @id @default(uuid())
+  entityIdentifier String @unique
+  identifierAliases String[] @default([])
+  entityType FederationEntityType
+  status FederationEntityStatus @default(ACTIVE)
+  trustMarkJwt String
+  trustMarkOwnerDid String
+  authorizedConfigs String[] @default([])
+  entityConfiguration Json
+  trustRegistryVersionId String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model IssuedCredentialInstance {
+  id String @id @default(uuid())
+  credentialId String @unique
+  credentialConfigurationId String
+  subjectIdentifier String
+  issuerIdentifier String
+  parentCredentialId String?
+  status IssuedCredentialStatus @default(ACTIVE)
+  revocationReason String?
+  immutableHistoricalState Boolean @default(false)
+  issuedAt DateTime
+  expiresAt DateTime
+  updatedAt DateTime @updatedAt
+}
+
+model StatusListShard {
+  shardId String @id
+  credentialIssuer String
+  credentialConfigurationId String
+  rollingWindow String
+  capacityBits Int @default(131072)
+  allocatedCount Int @default(0)
+  encodedBitstring String
+  version Int @default(1)
+  updatedAt DateTime @updatedAt
+  @@unique([credentialIssuer, credentialConfigurationId, rollingWindow])
+}
+
+model IssuanceJob {
+  id String @id @default(uuid())
+  status IssuanceJobStatus @default(PENDING)
+  totalItems Int
+  succeeded Int @default(0)
+  failed Int @default(0)
+  diagnostics Json?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model IssuedCredential {
+  id String @id @default(uuid())
+  vcId String @unique
+  credentialIssuer String
+  credentialConfigurationId String
+  subjectDid String
+  statusShardId String
+  statusListIndex Int
+  credentialPayload Json
+  revoked Boolean @default(false)
+  createdAt DateTime @default(now())
+  @@unique([statusShardId, statusListIndex])
+}
+
+model WalletCredential {
+  id String @id @default(uuid())
+  vcId String @unique
+  entityDid String
+  holderDid String
+  credentialConfigurationId String
+  issuerDid String
+  status CredentialStatus @default(ACTIVE)
+  delegationEpochId String?
+  payload Json
+  createdAt DateTime @default(now())
+}
+
+model DelegationRecord {
+  id String @id @default(uuid())
+  entityDid String
+  holderDid String
+  delegationVcId String
+  delegationEpochId String
+  status DelegationStatus @default(ACTIVE)
+  allowedScopes String[] @default([])
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model VerificationJob {
+  id String @id @default(uuid())
+  verifierClientId String
+  status VerificationJobStatus @default(PENDING)
+  traceMatrix Json?
+  errorDetails String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model VerificationAuditRecord {
+  id String @id @default(uuid())
+  presentationSessionId String
+  parentSessionId String?
+  delegationEpochId String?
+  verifierClientId String
+  overallStatus Boolean
+  errorCode String?
+  traceSteps Json
+  createdAt DateTime @default(now())
+  @@index([presentationSessionId])
+  @@index([verifierClientId, overallStatus])
+}
+
+model ApprovalRequest {
+  id String @id @default(uuid())
+  entityDid String
+  initiatorDid String
+  payloadHash String
+  requiredApprovals Int @default(2)
+  currentApprovals Int @default(0)
+  approverDids String[] @default([])
+  status ApprovalStatus @default(PENDING)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model ManagedKey {
+  id String @id @default(uuid())
+  keyId String @unique
+  didDocumentId String
+  keyRole KeyRole
+  formatProfile KeyFormatProfile
+  suiteIdentifier String
+  publicKeyMultibase String
+  encryptedPrivateKey String
+  ivHex String
+  authTagHex String
+  status KeyLifecycleStatus @default(ACTIVE)
+  version Int @default(1)
+  createdAt DateTime @default(now())
+  retiredAt DateTime?
+  revokedAt DateTime?
+}
+
+model VaultCertificate {
+  certId String @id @default(uuid())
+  purpose CertPurpose
+  subjectDn String
+  serialNumber String @unique
+  pemCertificate String
+  encryptedPrivateKey String
+  ivHex String
+  authTagHex String
+  status CertStatus @default(ACTIVE)
+  createdAt DateTime @default(now())
+}
+
+model VaultQuorumCeremony {
+  ceremonyId String @id @default(uuid())
+  operation String
+  targetId String
+  initiatorId String
+  approver1Id String?
+  approver2Id String?
+  status CeremonyStatus @default(PENDING)
+  createdAt DateTime @default(now())
+  executedAt DateTime?
+}
+
+model FunnelEvent {
+  id String @id @default(uuid())
+  traceId String
+  relyingPartyId String
+  stage FunnelStage
+  status FunnelStatus
+  latencyMs Int
+  createdAt DateTime @default(now())
+  @@index([relyingPartyId, stage])
+}
+
+model ImmutableAuditLog {
+  seqId Int @id @default(autoincrement())
+  traceId String
+  actorDid String
+  action String
+  payloadHash String
+  previousHash String
+  entryHash String
+  createdAt DateTime @default(now())
+}
