@@ -5,7 +5,9 @@ import sensible from '@fastify/sensible';
 import rateLimit from '@fastify/rate-limit';
 import { Redis } from 'ioredis';
 import { PrismaClient } from '@prisma/client';
+import { PrismaPg } from '@prisma/adapter-pg';
 import { randomUUID } from 'node:crypto';
+import formbody from '@fastify/formbody';
 import { jwtVerify, importJWK } from 'jose';
 import { env } from './config/env.js';
 import { NonceGuardService } from './modules/edge-gateway/services/nonce-guard.service.js';
@@ -40,11 +42,15 @@ import { CertificateChainService } from './modules/vault-observability/services/
 import { V1CredentialService } from './modules/issuer-status/services/v1-credential.service.js';
 import { V1V2NegotiationService } from './modules/edge-gateway/services/v1-v2-negotiation.service.js';
 import { ImmutableAuditService } from './modules/vault-observability/services/immutable-audit.service.js';
+import { DgftAdapter } from './integrations/dgft/dgft-adapter.service.js';
+import { DgftIntegrationService, DgftIntegrationError } from './integrations/dgft/dgft-integration.service.js';
+import { IntegrationAdapterRegistry } from './modules/external-integration-registry/services/integration-adapter.registry.js';
 
 const app = Fastify({ logger: true, requestIdHeader: 'x-request-id', requestIdLogLabel: 'traceId' });
 await app.register(cors, { origin: false });
 await app.register(helmet);
 await app.register(sensible);
+await app.register(formbody);
 await app.register(rateLimit, { max: 100, timeWindow: '1 minute' });
 
 declare module 'fastify' {
@@ -65,7 +71,8 @@ app.addHook('onResponse', async (request, reply) => {
   requestMetrics.status.set(key, (requestMetrics.status.get(key) ?? 0) + 1);
 });
 
-const prisma = new PrismaClient({ datasources: { db: { url: env.databaseUrl } } });
+const prismaAdapter = new PrismaPg({ connectionString: env.databaseUrl });
+const prisma = new PrismaClient({ adapter: prismaAdapter });
 const redis = new Redis(env.redisUrl, { lazyConnect: true, maxRetriesPerRequest: 2 });
 
 const nonceGuard = new NonceGuardService({
@@ -88,7 +95,7 @@ await app.register(authOidcPlugin, {
 
 app.addHook('preHandler', async (request, reply) => {
   if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) return;
-  if (request.url === '/v2/status/webhook') return;
+  if (request.url === '/v2/status/webhook' || request.url.startsWith('/UAT_CP/') || request.url.startsWith('/.well-known/')) return;
   await app.authenticateToken(request, reply);
   if (reply.sent) return;
   if (request.principal.authMethod !== 'DPOP_BOUND_JWT') {
@@ -149,6 +156,10 @@ const mdocCose = new MdocCoseService();
 const certificateChain = new CertificateChainService();
 const v1Credential = new V1CredentialService(kms);
 const versionNegotiation = new V1V2NegotiationService();
+const dgftAdapter = new DgftAdapter();
+const integrationRegistry = new IntegrationAdapterRegistry();
+integrationRegistry.register(dgftAdapter);
+const dgftIntegration = new DgftIntegrationService(prisma, dgftAdapter);
 const immutableAudit = new ImmutableAuditService(prisma);
 
 
@@ -199,6 +210,135 @@ app.get('/v2/categories/:code/credentials', { preHandler: app.authenticateToken 
   const hasMore = credentials.length > limit;
   const items = hasMore ? credentials.slice(0, limit) : credentials;
   return { items, nextCursor: hasMore ? items.at(-1)?.id : null, hasMore };
+});
+
+function sendDgftError(reply: any, error: unknown, traceId: string) {
+  if (error instanceof DgftIntegrationError) {
+    reply.header('Retry-After', error.retryable ? '5' : '0');
+    return reply.status(error.httpStatus).send({ error: { code: error.code, message: error.message, retryable: error.retryable, correlation_id: error.correlationId || traceId } });
+  }
+  const correlationId = randomUUID();
+  return reply.status(503).send({ error: { code: 'TEMPORARILY_UNAVAILABLE', message: 'A DGFT dependency is temporarily unavailable.', retryable: true, correlation_id: correlationId } });
+}
+
+function requireWalletAttestation(request: any, reply: any): boolean {
+  const attestation = typeof request.headers['x-dgft-wallet-attestation'] === 'string' ? request.headers['x-dgft-wallet-attestation'] : '';
+  if (!attestation) {
+    reply.status(401).send({ error: { code: 'WALLET_AUTHENTICATION_FAILED', message: 'Wallet attestation or mTLS identity is required.', retryable: false, correlation_id: request.traceId } });
+    return false;
+  }
+  return true;
+}
+
+app.post('/UAT_CP/btn/wallet-connections', { preHandler: app.authenticateToken }, async (request, reply) => {
+  const idempotencyKey = typeof request.headers['idempotency-key'] === 'string' ? request.headers['idempotency-key'] : '';
+  try { return reply.status(201).send(await dgftIntegration.createConnection(request.principal.sub, request.body as Record<string, unknown>, idempotencyKey)); }
+  catch (error) { return sendDgftError(reply, error, request.traceId); }
+});
+
+app.get('/UAT_CP/btn/wallet-connections/:id', async (request, reply) => {
+  if (!requireWalletAttestation(request, reply)) return;
+  try { return await dgftIntegration.getConnection((request.params as { id: string }).id); }
+  catch (error) { return sendDgftError(reply, error, request.traceId); }
+});
+
+app.post('/UAT_CP/btn/wallet-connections/:id/challenge', async (request, reply) => {
+  if (!requireWalletAttestation(request, reply)) return;
+  const idempotencyKey = typeof request.headers['idempotency-key'] === 'string' ? request.headers['idempotency-key'] : '';
+  try { return await dgftIntegration.requestChallenge((request.params as { id: string }).id, idempotencyKey, request.body as Record<string, unknown>); }
+  catch (error) { return sendDgftError(reply, error, request.traceId); }
+});
+
+app.post('/UAT_CP/btn/wallet-connections/:id/complete', async (request, reply) => {
+  if (!requireWalletAttestation(request, reply)) return;
+  const idempotencyKey = typeof request.headers['idempotency-key'] === 'string' ? request.headers['idempotency-key'] : '';
+  try { return await dgftIntegration.completeConnection((request.params as { id: string }).id, idempotencyKey, request.body as Record<string, unknown>); }
+  catch (error) { return sendDgftError(reply, error, request.traceId); }
+});
+
+app.get('/UAT_CP/btn/wallet-connections/:id/status', { preHandler: app.authenticateToken }, async (request, reply) => {
+  reply.header('Cache-Control', 'no-store');
+  try { return await dgftIntegration.getStatus((request.params as { id: string }).id, request.principal.sub); }
+  catch (error) { return sendDgftError(reply, error, request.traceId); }
+});
+
+app.get('/UAT_CP/iec/:iec/did.json', async (request, reply) => {
+  const { iec } = request.params as { iec: string };
+  const normalizedIec = iec.toUpperCase();
+  if (!/^[A-Z0-9]{10,15}$/.test(normalizedIec)) return reply.status(404).send({ error: { code: 'TRANSACTION_NOT_FOUND', message: 'IEC DID was not found.', retryable: false, correlation_id: request.traceId } });
+  const didId = `did:web:www.egtf.dgft.gov.in:UAT_CP:iec:${normalizedIec}`;
+  const connection = await prisma.dgftWalletConnection.findFirst({ where: { iec: normalizedIec, status: 'CONNECTED', keyStatus: 'ACTIVE' }, orderBy: { completedAt: 'desc' } });
+  const verificationMethod = connection?.keyId && connection.publicKeyMultibase ? [{ id: `${didId}${connection.keyId}`, type: 'Ed25519VerificationKey2020', controller: didId, publicKeyMultibase: connection.publicKeyMultibase }] : [];
+  return { '@context': ['https://www.w3.org/ns/did/v1'], id: didId, verificationMethod, authentication: verificationMethod.map((method) => method.id), assertionMethod: verificationMethod.map((method) => method.id) };
+});
+
+app.post('/UAT_CP/btn/dia-issuance/offers', { preHandler: app.authenticateToken }, async (request, reply) => {
+  const idempotencyKey = typeof request.headers['idempotency-key'] === 'string' ? request.headers['idempotency-key'] : '';
+  try { return reply.status(201).send(await dgftIntegration.createOffer(request.principal.sub, request.body as Record<string, unknown>, idempotencyKey)); }
+  catch (error) { return sendDgftError(reply, error, request.traceId); }
+});
+
+app.get('/UAT_CP/oid4vci/offers/:offerId', async (request, reply) => {
+  try { return await dgftIntegration.getOffer((request.params as { offerId: string }).offerId); }
+  catch (error) { return sendDgftError(reply, error, request.traceId); }
+});
+
+app.get('/.well-known/openid-credential-issuer', async () => ({
+  credential_issuer: 'https://www.egtf.dgft.gov.in/UAT_CP/oid4vci',
+  authorization_servers: ['https://www.egtf.dgft.gov.in/UAT_CP/oid4vci'],
+  credential_endpoint: 'https://www.egtf.dgft.gov.in/UAT_CP/oid4vci/credential',
+  nonce_endpoint: 'https://www.egtf.dgft.gov.in/UAT_CP/oid4vci/nonce',
+  notification_endpoint: 'https://www.egtf.dgft.gov.in/UAT_CP/oid4vci/notification',
+  credential_configurations_supported: { IEC_DIA: { format: 'dc+sd-jwt', scope: 'iec_dia', cryptographic_binding_methods_supported: ['jwk'], credential_signing_alg_values_supported: ['EdDSA'], proof_types_supported: { jwt: { proof_signing_alg_values_supported: ['EdDSA'] } }, display: [{ name: 'IEC DIA Credential', locale: 'en' }] } },
+  display: [{ name: 'DGFT IEC DIA Credential Issuer', locale: 'en' }],
+}));
+
+app.get('/.well-known/oauth-authorization-server', async () => ({
+  issuer: 'https://www.egtf.dgft.gov.in/UAT_CP/oid4vci',
+  token_endpoint: 'https://www.egtf.dgft.gov.in/UAT_CP/oid4vci/token',
+  grant_types_supported: ['urn:ietf:params:oauth:grant-type:pre-authorized_code'],
+  token_endpoint_auth_methods_supported: ['none'],
+}));
+
+app.post('/UAT_CP/oid4vci/token', async (request, reply) => {
+  const body = request.body as Record<string, string>;
+  if (body.grant_type !== 'urn:ietf:params:oauth:grant-type:pre-authorized_code') {
+    return sendDgftError(reply, new DgftIntegrationError(400, 'PROOF_CONTEXT_INVALID', 'Unsupported grant type.', false, request.traceId), request.traceId);
+  }
+  try { return await dgftIntegration.redeemToken(String(body.pre_authorized_code ?? ''), String(body.tx_code ?? '')); }
+  catch (error) { return sendDgftError(reply, error, request.traceId); }
+});
+
+app.post('/UAT_CP/oid4vci/nonce', async (request, reply) => {
+  const authorization = typeof request.headers.authorization === 'string' ? request.headers.authorization : '';
+  if (!authorization.startsWith('Bearer ')) return sendDgftError(reply, new DgftIntegrationError(401, 'WALLET_AUTHENTICATION_FAILED', 'A valid bearer access token is required.', false, request.traceId), request.traceId);
+  try { return await dgftIntegration.issueNonce(authorization.slice(7)); }
+  catch (error) { return sendDgftError(reply, error, request.traceId); }
+});
+
+app.post('/UAT_CP/oid4vci/credential', async (request, reply) => {
+  const authorization = typeof request.headers.authorization === 'string' ? request.headers.authorization : '';
+  const idempotencyKey = typeof request.headers['idempotency-key'] === 'string' ? request.headers['idempotency-key'] : '';
+  if (!authorization.startsWith('Bearer ')) return sendDgftError(reply, new DgftIntegrationError(401, 'WALLET_AUTHENTICATION_FAILED', 'A valid bearer access token is required.', false, request.traceId), request.traceId);
+  try { return await dgftIntegration.issueCredential(authorization.slice(7), idempotencyKey, request.body as Record<string, unknown>); }
+  catch (error) { return sendDgftError(reply, error, request.traceId); }
+});
+
+app.post('/UAT_CP/oid4vci/notification', async (request, reply) => {
+  return reply.status(202).send({ status: 'ACCEPTED' });
+});
+
+app.post('/UAT_CP/btn/dia-issuance/:id/complete', async (request, reply) => {
+  if (!requireWalletAttestation(request, reply)) return;
+  const idempotencyKey = typeof request.headers['idempotency-key'] === 'string' ? request.headers['idempotency-key'] : '';
+  try { return await dgftIntegration.completeIssuance((request.params as { id: string }).id, idempotencyKey, request.body as Record<string, unknown>); }
+  catch (error) { return sendDgftError(reply, error, request.traceId); }
+});
+
+app.get('/UAT_CP/btn/dia-issuance/:id/status', { preHandler: app.authenticateToken }, async (request, reply) => {
+  reply.header('Cache-Control', 'no-store');
+  try { return await dgftIntegration.getIssuanceStatus((request.params as { id: string }).id, request.principal.sub); }
+  catch (error) { return sendDgftError(reply, error, request.traceId); }
 });
 
 app.get('/health/ready', async (_request, reply) => {

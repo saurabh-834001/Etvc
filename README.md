@@ -56,6 +56,12 @@ Production-oriented modular monolith for enterprise Verifiable Credentials.
 
 Credential categories support `HOT`, `WARM`, and `COLD` storage tiers, category retention policy, tenant binding, and composite tenant/category/status/time indexes.
 
+## DGFT wallet integration
+
+Component 08 provides a source-neutral external integration registry and a DGFT adapter. The implementation exposes the `/UAT_CP/btn/wallet-connections`, `/UAT_CP/btn/dia-issuance`, `/UAT_CP/oid4vci`, `/UAT_CP/iec/{iec}/did.json`, and OIDC metadata routes. Wallet and issuance state is persisted, replay/idempotency guarded, terminal-state constrained, and owner-bound.
+
+Run migrations in order, including `202612120003_external_integrations`, before starting DGFT routes.
+
 ## Security configuration
 
 Production startup fails when required secrets or master keys are missing or malformed. `OIDC_JWKS_URI` must point to the issuer JWKS endpoint. PostgreSQL and Redis are mandatory readiness dependencies.

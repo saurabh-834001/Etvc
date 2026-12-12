@@ -1,6 +1,5 @@
 datasource db {
   provider = "postgresql"
-  url      = env("DATABASE_URL")
 }
 
 generator client {
@@ -125,10 +124,205 @@ enum FunnelStage {
   DECISION_COMMITTED
 }
 
+enum ExternalIntegrationStatus {
+  ACTIVE
+  SUSPENDED
+  RETIRED
+}
+
+enum ExternalTransactionStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  REJECTED
+  EXPIRED
+  FAILED
+  CANCELLED
+}
+
 enum FunnelStatus {
   SUCCESS
   FAILED
   DROPPED
+}
+
+enum DgftWalletConnectionStatus {
+  PENDING_WALLET
+  WALLET_OPENED
+  PENDING_CHALLENGE
+  VERIFYING
+  CONNECTED
+  REJECTED
+  EXPIRED
+  FAILED
+  CANCELLED
+}
+
+enum DgftIssuanceStatus {
+  OFFER_CREATED
+  OFFER_RETRIEVED
+  TOKEN_ISSUED
+  PROOF_PENDING
+  ISSUING
+  ISSUED
+  STORED
+  REJECTED
+  EXPIRED
+  FAILED
+  CANCELLED
+}
+
+enum DgftKeyStatus {
+  PENDING
+  ACTIVE
+  RETIRED
+  REVOKED
+}
+
+model ExternalIntegration {
+  id              String                  @id @default(uuid())
+  sourceId        String                  @unique
+  apiVersion      String
+  baseUrl         String
+  environment     String
+  status          ExternalIntegrationStatus @default(ACTIVE)
+  metadataJson    Json
+  createdAt       DateTime                @default(now())
+  updatedAt       DateTime                @updatedAt
+
+  transactions    ExternalIntegrationTransaction[]
+}
+
+model ExternalIntegrationTransaction {
+  id              String                    @id @default(uuid())
+  sourceId        String
+  sourceTransactionId String                @unique
+  entityDid       String?
+  subjectId       String?
+  status          ExternalTransactionStatus @default(PENDING)
+  payloadHash     String
+  expiresAt       DateTime?
+  correlationId   String
+  idempotencyKey  String?
+  responseJson    Json?
+  createdAt       DateTime                  @default(now())
+  updatedAt       DateTime                  @updatedAt
+
+  integration     ExternalIntegration       @relation(fields: [sourceId], references: [sourceId])
+
+  @@index([sourceId, status, updatedAt])
+  @@index([subjectId, sourceId, status])
+  @@index([correlationId])
+}
+
+model IdempotencyReceipt {
+  id             String   @id @default(uuid())
+  scope          String
+  idempotencyKey String
+  requestHash    String
+  responseStatus Int
+  responseJson   Json
+  expiresAt      DateTime
+  createdAt      DateTime @default(now())
+
+  @@unique([scope, idempotencyKey])
+  @@index([expiresAt])
+}
+
+model DgftWalletConnection {
+  id                  String                     @id @default(uuid())
+  connectionId        String                     @unique
+  dgftUserSub         String
+  iec                 String
+  walletId            String
+  walletName          String
+  walletBaseUrl       String
+  walletConnectUrl    String
+  credentialReceiveUrl String
+  mode                String
+  status              DgftWalletConnectionStatus @default(PENDING_WALLET)
+  iecDid              String?
+  keyId               String?
+  keyType             String?
+  publicKeyMultibase  String?
+  keyStatus           DgftKeyStatus             @default(PENDING)
+  expiresAt           DateTime
+  completedAt         DateTime?
+  errorCode           String?
+  correlationId       String?
+  createdAt           DateTime                  @default(now())
+  updatedAt           DateTime                  @updatedAt
+
+  challenges          DgftKeyChallenge[]
+  issuanceOffers      DgftDiaIssuance[]
+
+  @@index([dgftUserSub, iec, status])
+  @@index([expiresAt, status])
+}
+
+model DgftKeyChallenge {
+  id              String             @id @default(uuid())
+  challengeId     String             @unique
+  connectionId    String
+  connection      DgftWalletConnection @relation(fields: [connectionId], references: [id])
+  challenge       String
+  action          String
+  audience        String
+  nonceJti        String             @unique
+  expiresAt       DateTime
+  consumedAt      DateTime?
+  idempotencyKey  String
+  createdAt       DateTime           @default(now())
+
+  @@unique([connectionId, idempotencyKey])
+  @@index([challengeId, expiresAt, consumedAt])
+}
+
+model DgftDiaIssuance {
+  id                       String              @id @default(uuid())
+  issuanceId               String              @unique
+  offerId                  String              @unique
+  dgftUserSub              String
+  iec                      String
+  walletConnectionId       String
+  walletConnection         DgftWalletConnection @relation(fields: [walletConnectionId], references: [id])
+  walletId                 String
+  holderDid                String
+  credentialConfigurationId String
+  status                   DgftIssuanceStatus  @default(OFFER_CREATED)
+  preAuthorizedCodeHash    String
+  preAuthorizedCode        String?
+  accessTokenHash          String?
+  nonce                    String?
+  nonceExpiresAt           DateTime?
+  nonceConsumedAt          DateTime?
+  notificationId           String?
+  issuedAt                 DateTime?
+  storedAt                 DateTime?
+  expiresAt                DateTime
+  errorCode                String?
+  correlationId            String?
+  createdAt                DateTime            @default(now())
+  updatedAt                DateTime            @updatedAt
+
+  receipts                 DgftWalletReceipt[]
+
+  @@index([dgftUserSub, iec, status])
+  @@index([expiresAt, status])
+}
+
+model DgftWalletReceipt {
+  id              String            @id @default(uuid())
+  issuanceId      String
+  issuance        DgftDiaIssuance   @relation(fields: [issuanceId], references: [id])
+  notificationId  String
+  receiptJti      String            @unique
+  walletReceipt   String
+  storedAt        DateTime
+  idempotencyKey  String
+  createdAt       DateTime          @default(now())
+
+  @@unique([issuanceId, idempotencyKey])
 }
 
 model GatewayAuditEvent {

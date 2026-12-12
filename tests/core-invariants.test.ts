@@ -21,6 +21,8 @@ import { Rfc9162MerkleService } from '../src/modules/issuer-status/services/rfc9
 import { BbsStatusService } from '../src/modules/issuer-status/services/bbs-status.service.js';
 import { SobeV2Service } from '../src/modules/issuer-status/services/sobe-v2.service.js';
 import { MdocCoseService } from '../src/modules/key-management/services/mdoc-cose.service.js';
+import { DgftAdapter } from '../src/integrations/dgft/dgft-adapter.service.js';
+import { DgftIntegrationService, DgftIntegrationError } from '../src/integrations/dgft/dgft-integration.service.js';
 
 describe('EntityLocker C01-C07 invariants', () => {
   it('consumes c_nonce once', async () => {
@@ -222,6 +224,42 @@ describe('EntityLocker C01-C07 invariants', () => {
     expect(await bbs.verify(credential)).toBe(true);
     const proof = await bbs.disclose(credential, [0, 2], 'sandbox-audience-nonce');
     expect(await bbs.verifyDisclosure(credential, proof, [0, 2], 'sandbox-audience-nonce')).toBe(true);
+  });
+
+  it('maps DGFT source statuses and errors through Component 08', () => {
+    const adapter = new DgftAdapter();
+    expect(adapter.mapStatus('CONNECTED')).toBe('COMPLETED');
+    expect(adapter.mapStatus('ISSUING')).toBe('PROCESSING');
+    expect(adapter.mapStatus('EXPIRED')).toBe('EXPIRED');
+    expect(adapter.mapError('REPLAY_DETECTED', 'corr-1').httpStatus).toBe(409);
+  });
+
+  it('creates an idempotent DGFT wallet connection', async () => {
+    const receipts = new Map<string, any>();
+    const prisma = {
+      idempotencyReceipt: {
+        findUnique: async ({ where }: any) => receipts.get(`${where.scope_idempotencyKey.scope}:${where.scope_idempotencyKey.idempotencyKey}`) ?? null,
+        create: async ({ data }: any) => { receipts.set(`${data.scope}:${data.idempotencyKey}`, data); return data; },
+      },
+      dgftWalletConnection: {
+        create: async ({ data }: any) => data,
+      },
+    };
+    const service = new DgftIntegrationService(prisma, new DgftAdapter());
+    const body = { iec: 'AACFN2384G', wallet_id: 'BTN', wallet_name: 'BTN Wallet', wallet_connect_url: 'https://wallet.btn.gov.in/connect', wallet_base_url: 'https://wallet.btn.gov.in', credential_receive_url: 'https://wallet.btn.gov.in/receive', mode: 'SAME_DEVICE_OR_QR' };
+    const first = await service.createConnection('user-1', body, 'idem-1');
+    const second = await service.createConnection('user-1', body, 'idem-1');
+    expect(first.wallet_connection_id).toBe(second.wallet_connection_id);
+  });
+
+  it('rejects cross-user DGFT status ownership', async () => {
+    const prisma = {
+      dgftWalletConnection: {
+        findUnique: async () => ({ connectionId: 'WCON-1', dgftUserSub: 'owner-1', iec: 'AACFN2384G', status: 'CONNECTED', walletId: 'BTN', keyStatus: 'ACTIVE', iecDid: 'did:web:test', expiresAt: new Date(Date.now() + 60000), updatedAt: new Date(), errorCode: null, correlationId: 'corr-1' }),
+      },
+    };
+    const service = new DgftIntegrationService(prisma, new DgftAdapter());
+    await expect(service.getStatus('WCON-1', 'other-user')).rejects.toBeInstanceOf(DgftIntegrationError);
   });
 
   it('creates and verifies a P-256 COSE_Sign1 mdoc envelope', async () => {
