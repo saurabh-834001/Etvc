@@ -15,6 +15,17 @@ const rabbitMqPlugin: FastifyPluginAsync<RabbitMqOptions> = async (app, options)
   const connection: ChannelModel = await amqp.connect(options.url);
   const channel: Channel = await connection.createChannel();
   await channel.assertExchange('entitylocker.dlx', 'direct', { durable: true });
+  await channel.assertExchange('entitylocker.retry', 'direct', { durable: true });
+  await channel.assertQueue('q.status.cascade.retry', {
+    durable: true,
+    arguments: {
+      'x-queue-type': 'quorum',
+      'x-message-ttl': 5000,
+      'x-dead-letter-exchange': '',
+      'x-dead-letter-routing-key': 'q.status.cascade',
+    },
+  });
+  await channel.bindQueue('q.status.cascade.retry', 'entitylocker.retry', 'q.status.cascade');
   await channel.assertQueue('q.status.cascade.dlq', { durable: true, arguments: { 'x-queue-type': 'quorum' } });
   await channel.bindQueue('q.status.cascade.dlq', 'entitylocker.dlx', 'q.status.cascade');
   await channel.assertQueue('q.status.cascade', {
@@ -39,7 +50,14 @@ const rabbitMqPlugin: FastifyPluginAsync<RabbitMqOptions> = async (app, options)
         await handler(payload);
         channel.ack(message);
       } catch {
-        channel.nack(message, false, false);
+        const attempt = Number(message.properties.headers?.attempt ?? 0);
+        if (attempt < 3) {
+          channel.publish('entitylocker.retry', 'q.status.cascade', message.content, { persistent: true, headers: { attempt: attempt + 1 } });
+          channel.ack(message);
+        } else {
+          channel.publish('entitylocker.dlx', 'q.status.cascade', message.content, { persistent: true, headers: { attempt: 4, poison: true } });
+          channel.ack(message);
+        }
       }
     }, { noAck: false });
   });

@@ -33,6 +33,11 @@ if (statusWebhookSecret.length < 32) {
   throw new Error('STATUS_WEBHOOK_SECRET must contain at least 32 characters');
 }
 
+const statusPrfSaltHex = process.env.STATUS_PRF_SALT_HEX;
+if (nodeEnv === 'production' && (!statusPrfSaltHex || !/^[0-9a-fA-F]{64}$/.test(statusPrfSaltHex))) {
+  throw new Error('STATUS_PRF_SALT_HEX must contain exactly 32 bytes of hexadecimal');
+}
+
 export const env = {
   port,
   host: process.env.HOST ?? '0.0.0.0',
@@ -47,6 +52,7 @@ export const env = {
   vaultMasterKeyHex,
   makerCheckerSecret,
   statusWebhookSecret,
+  statusPrfSaltHex,
   trustAnchorJwkJson: process.env.TRUST_ANCHOR_JWK_JSON,
   otlpEndpoint: process.env.OTEL_EXPORTER_OTLP_ENDPOINT ?? 'http://localhost:4318',
 };

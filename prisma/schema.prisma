@@ -25,6 +25,18 @@ enum KeyLifecycleStatus {
   REVOKED
 }
 
+enum CredentialCategoryStatus {
+  ACTIVE
+  DEPRECATED
+  RETIRED
+}
+
+enum CredentialStorageTier {
+  HOT
+  WARM
+  COLD
+}
+
 enum CredentialStatus {
   ACTIVE
   REVOKED
@@ -145,6 +157,22 @@ model ParAuthorizationSession {
   createdAt DateTime @default(now())
 }
 
+model CredentialCategory {
+  id               String                  @id @default(uuid())
+  code             String                  @unique
+  name             String
+  description      String?
+  formatProfile    KeyFormatProfile
+  status           CredentialCategoryStatus @default(ACTIVE)
+  hotRetentionDays Int                     @default(365)
+  coldRetentionDays Int                    @default(3650)
+  storageTier      CredentialStorageTier   @default(HOT)
+  createdAt        DateTime                @default(now())
+  updatedAt        DateTime                @updatedAt
+
+  catalogEntries   CredentialCatalogEntry[]
+}
+
 model CredentialCatalogEntry {
   id String @id @default(uuid())
   credentialConfigurationId String @unique
@@ -154,8 +182,11 @@ model CredentialCatalogEntry {
   schemaDefinition Json
   parentConfigurationId String?
   immutableHistoricalState Boolean @default(false)
+  categoryId String?
+  category CredentialCategory? @relation(fields: [categoryId], references: [id])
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  @@index([categoryId, status, updatedAt])
 }
 
 model FederationTrustRegistryEntry {
@@ -183,9 +214,14 @@ model IssuedCredentialInstance {
   status IssuedCredentialStatus @default(ACTIVE)
   revocationReason String?
   immutableHistoricalState Boolean @default(false)
+  categoryId String?
+  tenantDid String?
+  storageTier CredentialStorageTier @default(HOT)
   issuedAt DateTime
   expiresAt DateTime
   updatedAt DateTime @updatedAt
+  @@index([subjectIdentifier, status])
+  @@index([tenantDid, categoryId, status, issuedAt])
 }
 
 model StatusListShard {
@@ -235,8 +271,13 @@ model WalletCredential {
   issuerDid String
   status CredentialStatus @default(ACTIVE)
   delegationEpochId String?
+  categoryId String?
+  tenantDid String?
+  storageTier CredentialStorageTier @default(HOT)
   payload Json
   createdAt DateTime @default(now())
+  @@index([tenantDid, categoryId, status, createdAt])
+  @@index([entityDid, holderDid, credentialConfigurationId])
 }
 
 model DelegationRecord {

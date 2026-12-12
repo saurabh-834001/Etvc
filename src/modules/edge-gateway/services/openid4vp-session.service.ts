@@ -42,6 +42,19 @@ export class OpenId4VpSessionService {
   }
 
   async consume(requestUri: string, nonce: string, audience: string): Promise<DcqlQuery> {
+    if (this.prisma) {
+      const stored = await this.prisma.parAuthorizationSession.findUnique({ where: { requestUri } });
+      if (!stored || stored.consumedAt || stored.expiresAt <= new Date()) throw new Error('AUTHORIZATION_REQUEST_INVALID_EXPIRED_OR_CONSUMED');
+      if (stored.nonce !== nonce) throw new Error('NONCE_MISMATCH');
+      if (stored.clientId !== audience) throw new Error('AUDIENCE_MISMATCH');
+      const claimed = await this.prisma.parAuthorizationSession.updateMany({
+        where: { requestUri, consumedAt: null, expiresAt: { gt: new Date() } },
+        data: { consumedAt: new Date() },
+      });
+      if (claimed.count !== 1) throw new Error('AUTHORIZATION_REQUEST_INVALID_OR_CONSUMED');
+      return stored.dcqlQueryJson as DcqlQuery;
+    }
+
     const session = this.sessions.get(requestUri);
     if (!session || session.consumed) throw new Error('AUTHORIZATION_REQUEST_INVALID_OR_CONSUMED');
     if (session.expiresAt <= Date.now()) throw new Error('AUTHORIZATION_REQUEST_EXPIRED');

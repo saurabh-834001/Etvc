@@ -35,6 +35,9 @@ Production-oriented modular monolith for enterprise Verifiable Credentials.
 - `POST /v2/keys` - generate an active envelope key (OIDC/DPoP bearer required)
 - `POST /v2/signing-policy/evaluate` - evaluate a DSA policy (OIDC/DPoP bearer required)
 - `GET /.well-known/did.json` - public DID document
+- `GET /v2/categories` - list active credential categories
+- `POST /v2/categories` - create a tenant-independent credential category
+- `GET /v2/categories/:code/credentials?tenantDid=...&cursor=...&limit=50` - cursor-paginate category credentials at scale
 - `POST /v1/credentials/issue` - issue VC 1.1 JSON-LD and `application/jwt` credentials with Ed25519
 - `POST /v1/presentations/verify` - verify legacy VC 1.1 credentials
 - `POST /v1/presentations/exchange` - DIF Presentation Exchange for V1 clients
@@ -50,6 +53,8 @@ Production-oriented modular monolith for enterprise Verifiable Credentials.
 - `POST /v2/profiles/mdoc-cose/issue` - create P-256 COSE_Sign1 mso_mdoc credentials
 - `POST /v2/profiles/mdoc-cose/verify` - verify P-256 COSE_Sign1 mso_mdoc credentials
 - `POST /v2/vault/certificates/verify-chain` - validate certificate-chain issuer linkage and validity
+
+Credential categories support `HOT`, `WARM`, and `COLD` storage tiers, category retention policy, tenant binding, and composite tenant/category/status/time indexes.
 
 ## Security configuration
 

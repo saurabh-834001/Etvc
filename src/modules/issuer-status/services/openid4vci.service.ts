@@ -57,6 +57,21 @@ export class OpenId4VciService {
   }
 
   async exchange(code: string, txCode?: string): Promise<{ credentialConfigurationId: string; subjectDid: string }> {
+    if (this.prisma) {
+      const stored = await this.prisma.parAuthorizationSession.findUnique({ where: { requestUri: `urn:ietf:params:oauth:pre-authorized-code:${code}` } });
+      if (!stored || stored.consumedAt || stored.expiresAt <= new Date()) throw new Error('PRE_AUTHORIZED_CODE_INVALID_EXPIRED_OR_CONSUMED');
+      const data = stored.dcqlQueryJson as { credentialConfigurationId: string; subjectDid: string; txCodeHash?: string };
+      if (data.txCodeHash) {
+        if (!txCode || createHash('sha256').update(txCode).digest('hex') !== data.txCodeHash) throw new Error('INVALID_TRANSACTION_CODE');
+      }
+      const claimed = await this.prisma.parAuthorizationSession.updateMany({
+        where: { requestUri: `urn:ietf:params:oauth:pre-authorized-code:${code}`, consumedAt: null, expiresAt: { gt: new Date() } },
+        data: { consumedAt: new Date() },
+      });
+      if (claimed.count !== 1) throw new Error('PRE_AUTHORIZED_CODE_INVALID_OR_CONSUMED');
+      return { credentialConfigurationId: data.credentialConfigurationId, subjectDid: data.subjectDid };
+    }
+
     const record = this.offers.get(code);
     if (!record || record.consumed) throw new Error('PRE_AUTHORIZED_CODE_INVALID_OR_CONSUMED');
     if (record.expiresAt <= Date.now()) throw new Error('PRE_AUTHORIZED_CODE_EXPIRED');

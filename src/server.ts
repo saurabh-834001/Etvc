@@ -6,6 +6,7 @@ import rateLimit from '@fastify/rate-limit';
 import { Redis } from 'ioredis';
 import { PrismaClient } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
+import { jwtVerify, importJWK } from 'jose';
 import { env } from './config/env.js';
 import { NonceGuardService } from './modules/edge-gateway/services/nonce-guard.service.js';
 import { VerifierEngineService } from './modules/vp-verifier/services/verifier-engine.service.js';
@@ -38,6 +39,7 @@ import { MdocCoseService } from './modules/key-management/services/mdoc-cose.ser
 import { CertificateChainService } from './modules/vault-observability/services/certificate-chain.service.js';
 import { V1CredentialService } from './modules/issuer-status/services/v1-credential.service.js';
 import { V1V2NegotiationService } from './modules/edge-gateway/services/v1-v2-negotiation.service.js';
+import { ImmutableAuditService } from './modules/vault-observability/services/immutable-audit.service.js';
 
 const app = Fastify({ logger: true, requestIdHeader: 'x-request-id', requestIdLogLabel: 'traceId' });
 await app.register(cors, { origin: false });
@@ -84,11 +86,32 @@ await app.register(authOidcPlugin, {
   jwksUri: env.oidcJwksUri,
 });
 
+app.addHook('preHandler', async (request, reply) => {
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) return;
+  if (request.url === '/v2/status/webhook') return;
+  await app.authenticateToken(request, reply);
+  if (reply.sent) return;
+  if (request.principal.authMethod !== 'DPOP_BOUND_JWT') {
+    return reply.status(403).send({ error: 'FORBIDDEN', code: 'DPOP_REQUIRED', traceId: request.traceId });
+  }
+  const privilegedRoles = ['ENTITY_ADMIN', 'ISSUER', 'VERIFIER', 'CUSTODIAN', 'OPERATOR'];
+  if (!request.principal.roles.some((role) => privilegedRoles.includes(role))) {
+    return reply.status(403).send({ error: 'FORBIDDEN', code: 'INSUFFICIENT_ROLE_SCOPE', traceId: request.traceId });
+  }
+  if (request.principal.tenantId && typeof request.body === 'object' && request.body) {
+    const body = request.body as Record<string, unknown>;
+    const tenantRef = body.tenantDid ?? body.entityDid ?? body.subjectDid;
+    if (typeof tenantRef === 'string' && tenantRef !== request.principal.tenantId) {
+      return reply.status(403).send({ error: 'FORBIDDEN', code: 'TENANT_MISMATCH', traceId: request.traceId });
+    }
+  }
+});
+
 const kms = new EnvelopeKmsService(env.kmsMasterKeyHex, prisma);
 await kms.restoreFromStore();
 const parSessions = new ParSessionService(prisma);
 const gatewayAudit = new GatewayAuditService(prisma);
-const shardedStatus = new ShardedStatusListService(env.statusWebhookSecret);
+const shardedStatus = new ShardedStatusListService(env.statusWebhookSecret, env.statusPrfSaltHex);
 const walletDelegation = new WalletDelegationService(prisma);
 const verificationAudit = new VerificationAuditService(prisma);
 const quorumCeremony = new QuorumCeremonyService(prisma);
@@ -99,6 +122,23 @@ const credentialProfiles = new CredentialProfileService();
 const hybridPqKms = new HybridPqKmsService(env.kmsMasterKeyHex);
 const requestMetrics = { total: 0, status: new Map<string, number>(), latencyMsTotal: 0 };
 const credentialIssuance = new CredentialIssuanceService(prisma);
+
+async function verifyPresentationProof(vpToken: Record<string, unknown>): Promise<boolean> {
+  const proof = vpToken.proof as { jws?: string; verificationMethod?: string } | undefined;
+  const holder = typeof vpToken.holder === 'string' ? vpToken.holder : '';
+  if (!proof?.jws || !holder.startsWith('did:web:') || !proof.verificationMethod) return false;
+  try {
+    const resolved = await didResolver.resolve(holder);
+    const methods = (resolved.document.verificationMethod ?? []) as Array<{ id?: string; publicKeyJwk?: JWK; publicKeyPem?: string }>;
+    const method = methods.find((candidate) => candidate.id === proof.verificationMethod);
+    if (!method?.publicKeyJwk) return false;
+    const key = await importJWK(method.publicKeyJwk, method.publicKeyJwk.alg ?? 'EdDSA');
+    await jwtVerify(proof.jws, key, { algorithms: ['EdDSA', 'ES256', 'ES384'] });
+    return true;
+  } catch {
+    return false;
+  }
+}
 const openId4Vci = new OpenId4VciService(prisma);
 const openId4Vp = new OpenId4VpSessionService(prisma);
 const rfc9162Merkle = new Rfc9162MerkleService();
@@ -107,8 +147,10 @@ const sobe = new SobeV2Service(env.kmsMasterKeyHex);
 const didHardening = new DidHardeningService();
 const mdocCose = new MdocCoseService();
 const certificateChain = new CertificateChainService();
-const v1Credential = new V1CredentialService();
+const v1Credential = new V1CredentialService(kms);
 const versionNegotiation = new V1V2NegotiationService();
+const immutableAudit = new ImmutableAuditService(prisma);
+
 
 app.get('/health/live', async () => ({ status: 'ok' }));
 app.get('/metrics', async (_request, reply) => {
@@ -124,6 +166,41 @@ app.get('/metrics', async (_request, reply) => {
     `entitylocker_http_request_duration_ms_average ${averageLatency.toFixed(3)}`,
   ].filter(Boolean).join('\n'));
 });
+app.get('/v2/categories', async () => {
+  return prisma.credentialCategory.findMany({ where: { status: 'ACTIVE' }, orderBy: { code: 'asc' } });
+});
+
+app.post('/v2/categories', { preHandler: app.authenticateToken }, async (request, reply) => {
+  const body = request.body as { code?: string; name?: string; description?: string; formatProfile?: 'DATA_INTEGRITY_LDP' | 'SD_JWT_JOSE' | 'MDOC_COSE'; hotRetentionDays?: number; coldRetentionDays?: number };
+  if (!body.code || !body.name || !body.formatProfile) return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'MISSING_CATEGORY_PARAMETERS' });
+  try {
+    const category = await prisma.credentialCategory.create({
+      data: { code: body.code.toUpperCase(), name: body.name, description: body.description, formatProfile: body.formatProfile, hotRetentionDays: body.hotRetentionDays ?? 365, coldRetentionDays: body.coldRetentionDays ?? 3650 },
+    });
+    return reply.status(201).send(category);
+  } catch (error) {
+    return reply.status(409).send({ error: 'CONFLICT', code: error instanceof Error ? error.message : 'CATEGORY_CREATE_FAILED' });
+  }
+});
+
+app.get('/v2/categories/:code/credentials', { preHandler: app.authenticateToken }, async (request, reply) => {
+  const { code } = request.params as { code: string };
+  const query = request.query as { tenantDid?: string; cursor?: string; limit?: string };
+  if (!query.tenantDid) return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'MISSING_TENANT_DID' });
+  const limit = Math.min(Math.max(Number(query.limit ?? 50), 1), 200);
+  const category = await prisma.credentialCategory.findUnique({ where: { code: code.toUpperCase() } });
+  if (!category) return reply.status(404).send({ error: 'NOT_FOUND', code: 'CATEGORY_NOT_FOUND' });
+  const credentials = await prisma.walletCredential.findMany({
+    take: limit + 1,
+    ...(query.cursor ? { cursor: { id: query.cursor }, skip: 1 } : {}),
+    where: { tenantDid: query.tenantDid, categoryId: category.id },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+  });
+  const hasMore = credentials.length > limit;
+  const items = hasMore ? credentials.slice(0, limit) : credentials;
+  return { items, nextCursor: hasMore ? items.at(-1)?.id : null, hasMore };
+});
+
 app.get('/health/ready', async (_request, reply) => {
   try {
     await Promise.all([prisma.$queryRaw`SELECT 1`, redis.ping()]);
@@ -161,14 +238,15 @@ app.post('/v1/credentials/issue', { preHandler: app.authenticateToken }, async (
 });
 
 app.post('/v1/presentations/verify', { preHandler: app.authenticateToken }, async (request, reply) => {
-  const body = request.body as { credential?: Record<string, unknown>; presentation_definition?: unknown };
+  const body = request.body as { credential?: Record<string, unknown>; jwt?: string; presentation_definition?: unknown };
   if (body.presentation_definition !== undefined) {
     return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'LEGACY_PEX_SUPPORTED', traceId: request.traceId });
   }
   if (!body.credential) {
     return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'MISSING_V1_CREDENTIAL' });
   }
-  const result = v1Credential.verifyLegacyCredential(body.credential);
+  const jwtResult = body.jwt ? v1Credential.verifyJwt(body.jwt) : { valid: false, errorCode: 'MISSING_V1_JWT' };
+  const result = jwtResult.valid ? v1Credential.verifyLegacyCredential(body.credential) : jwtResult;
   await verificationAudit.record({
     presentationSessionId: request.traceId,
     verifierClientId: 'legacy-v1-verifier',
@@ -340,7 +418,24 @@ app.post('/v2/presentations/verify', { preHandler: app.authenticateToken }, asyn
   if (!body.vpToken || !body.audience || !body.nonce) {
     return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'MISSING_VERIFICATION_PARAMETERS' });
   }
-  const engine = new VerifierEngineService(async () => true, async () => false, async () => true);
+  const proofOk = verifyPresentationProof(body.vpToken);
+  const checkRevocationFn = async (vc: Record<string, unknown>) => {
+    const vcId = typeof vc.id === 'string' ? vc.id : undefined;
+    if (!vcId) return true;
+    const issued = await prisma.issuedCredential.findUnique({ where: { vcId } });
+    return Boolean(issued?.revoked);
+  };
+  const checkTrustMarkFn = async (issuerDid: string) => {
+    if (!env.trustAnchorJwkJson) return false;
+    try {
+      const registry = new FederationTrustRegistryService(prisma, new EntityIdentifierNormalizerRegistry(), JSON.parse(env.trustAnchorJwkJson) as JWK);
+      const entry = await registry.verifyIssuerAccreditation(issuerDid, 'ENTERPRISE_REGISTRATION');
+      return entry.isAccredited;
+    } catch {
+      return false;
+    }
+  };
+  const engine = new VerifierEngineService(async (vp) => verifyPresentationProof(vp), checkRevocationFn, checkTrustMarkFn);
   const result = await engine.verifyPresentation(body.vpToken, { expectedAudience: body.audience, expectedNonce: body.nonce });
   await verificationAudit.record({
     presentationSessionId: request.traceId,
@@ -349,6 +444,8 @@ app.post('/v2/presentations/verify', { preHandler: app.authenticateToken }, asyn
     errorCode: result.errorCode,
     traceSteps: result.trace as unknown as Record<string, unknown>[],
   });
+  const auditEntry = immutableAudit.append(request.traceId, request.principal.sub, 'VP_VERIFICATION', { overallValid: result.overallValid, errorCode: result.errorCode });
+  await immutableAudit.persist(auditEntry);
   return reply.status(result.overallValid ? 200 : 400).send(result);
 });
 
@@ -364,18 +461,21 @@ app.post('/v2/keys', { preHandler: app.authenticateToken }, async (request, repl
     return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'MISSING_KEY_PARAMETERS' });
   }
   try {
-    return await kms.generateKey({ didDocumentId: body.didDocumentId, keyRole: body.keyRole, formatProfile: body.formatProfile, suiteIdentifier: body.suiteIdentifier });
+    const generated = await kms.generateKey({ didDocumentId: body.didDocumentId, keyRole: body.keyRole, formatProfile: body.formatProfile, suiteIdentifier: body.suiteIdentifier });
+    const auditEntry = immutableAudit.append(request.traceId, request.principal.sub, 'KEY_GENERATED', { keyId: generated.keyId, didDocumentId: generated.didDocumentId, formatProfile: generated.formatProfile });
+    await immutableAudit.persist(auditEntry);
+    return generated;
   } catch (error) {
     return reply.status(400).send({ error: 'KEY_GENERATION_FAILED', code: error instanceof Error ? error.message : 'UNKNOWN_ERROR' });
   }
 });
 
 app.post('/v2/wallet/credentials', { preHandler: app.authenticateToken }, async (request, reply) => {
-  const body = request.body as { vcId?: string; entityDid?: string; holderDid?: string; credentialConfigurationId?: string; issuerDid?: string; payload?: Record<string, unknown>; delegationEpochId?: string };
+  const body = request.body as { vcId?: string; entityDid?: string; holderDid?: string; credentialConfigurationId?: string; issuerDid?: string; payload?: Record<string, unknown>; delegationEpochId?: string; categoryId?: string; tenantDid?: string; storageTier?: 'HOT' | 'WARM' | 'COLD' };
   if (!body.vcId || !body.entityDid || !body.holderDid || !body.credentialConfigurationId || !body.issuerDid || !body.payload) {
     return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'MISSING_WALLET_CREDENTIAL_PARAMETERS' });
   }
-  const credential = await walletDelegation.storeCredential(body as { vcId: string; entityDid: string; holderDid: string; credentialConfigurationId: string; issuerDid: string; payload: Record<string, unknown>; delegationEpochId?: string });
+  const credential = await walletDelegation.storeCredential({ ...(body as { vcId: string; entityDid: string; holderDid: string; credentialConfigurationId: string; issuerDid: string; payload: Record<string, unknown>; delegationEpochId?: string }), categoryId: body.categoryId, tenantDid: body.tenantDid, storageTier: body.storageTier } as any);
   return reply.status(201).send(credential);
 });
 
@@ -404,7 +504,7 @@ app.post('/v2/delegations/:delegationEpochId/revoke', { preHandler: app.authenti
 });
 
 app.post('/v2/credentials/issue', { preHandler: app.authenticateToken }, async (request, reply) => {
-  const body = request.body as { credentialConfigurationId?: string; issuerDid?: string; subjectDid?: string; claims?: Record<string, unknown>; expiresAt?: string };
+  const body = request.body as { credentialConfigurationId?: string; issuerDid?: string; subjectDid?: string; claims?: Record<string, unknown>; expiresAt?: string; categoryId?: string; tenantDid?: string };
   if (!body.credentialConfigurationId || !body.issuerDid || !body.subjectDid || !body.claims || !body.expiresAt) {
     return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'MISSING_CREDENTIAL_PARAMETERS' });
   }
@@ -421,6 +521,9 @@ app.post('/v2/credentials/issue', { preHandler: app.authenticateToken }, async (
         subjectIdentifier: body.subjectDid,
         issuerIdentifier: body.issuerDid,
         status: 'ACTIVE',
+        categoryId: body.categoryId,
+        tenantDid: body.tenantDid,
+        storageTier: 'HOT',
         issuedAt: new Date(),
         expiresAt: new Date(body.expiresAt),
       },
@@ -480,6 +583,8 @@ app.post('/v2/status/revoke', { preHandler: app.authenticateToken }, async (requ
   const encodedBitstring = shardedStatus.setBit(credential.statusShardId, credential.statusListIndex, true);
   await prisma.statusListShard.update({ where: { shardId: credential.statusShardId }, data: { encodedBitstring } });
   await prisma.issuedCredential.update({ where: { vcId: body.vcId }, data: { revoked: true } });
+  const auditEntry = immutableAudit.append(request.traceId, request.principal.sub, 'CREDENTIAL_REVOKED', { vcId: body.vcId, reason: body.reason });
+  await immutableAudit.persist(auditEntry);
   await gatewayAudit.record({ actorSub: request.principal.sub, eventType: 'CREDENTIAL_REVOKED', httpMethod: request.method, routePath: request.url, statusCode: 200, metadata: { vcId: body.vcId, reason: body.reason } });
   return reply.status(200).send({ vcId: body.vcId, status: 'REVOKED' });
 });

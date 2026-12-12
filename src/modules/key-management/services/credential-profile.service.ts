@@ -47,6 +47,19 @@ export class CredentialProfileService {
       if (!cnf?.jwk) return { valid: false, errorCode: 'MISSING_HOLDER_JWK' };
       const key = await importJWK(cnf.jwk, 'EdDSA');
       const { payload } = await jwtVerify(jwt, key, { algorithms: ['EdDSA'] });
+      const disclosureParts = compact.slice(separator + 1).split('~').filter(Boolean);
+      for (let index = 0; index < disclosureParts.length; index += 2) {
+        const disclosedDigest = disclosureParts[index];
+        const disclosure = disclosureParts[index + 1];
+        if (!disclosure) return { valid: false, errorCode: 'INVALID_SD_DISCLOSURE' };
+        const decoded = Buffer.from(disclosure, 'base64url').toString('utf8');
+        let parsed: unknown;
+        try { parsed = JSON.parse(decoded); } catch { return { valid: false, errorCode: 'INVALID_SD_DISCLOSURE' }; }
+        if (!Array.isArray(parsed) || parsed.length !== 3) return { valid: false, errorCode: 'INVALID_SD_DISCLOSURE' };
+        const digest = createHash('sha256').update(JSON.stringify(parsed)).digest('base64url');
+        const disclosedDigests = payload._sd as string[] | undefined;
+        if (digest !== disclosedDigest || !disclosedDigests?.includes(digest)) return { valid: false, errorCode: 'SD_DISCLOSURE_DIGEST_MISMATCH' };
+      }
       const exp = typeof payload.exp === 'number' ? payload.exp : 0;
       if (exp <= Math.floor(Date.now() / 1000)) return { valid: false, errorCode: 'CREDENTIAL_EXPIRED' };
       return { valid: true, payload: payload as Record<string, unknown> };
@@ -77,7 +90,7 @@ export class CredentialProfileService {
       if (typeof envelope.validUntilEpoch !== 'number' || envelope.validUntilEpoch <= Math.floor(Date.now() / 1000)) {
         return { valid: false, errorCode: 'CREDENTIAL_EXPIRED' };
       }
-      return { valid: true, envelope };
+      return { valid: false, errorCode: 'MDOC_COSE_SIGNATURE_REQUIRED' };
     } catch {
       return { valid: false, errorCode: 'INVALID_MDOC_CBOR' };
     }

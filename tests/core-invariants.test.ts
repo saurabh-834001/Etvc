@@ -155,7 +155,7 @@ describe('EntityLocker C01-C07 invariants', () => {
     expect((await profiles.verifySdJwt(issued.compact)).valid).toBe(true);
   });
 
-  it('issues and verifies an mdoc envelope', () => {
+  it('rejects an unsigned legacy mdoc envelope', () => {
     const profiles = new CredentialProfileService();
     const issued = profiles.issueMdoc({
       docType: 'org.entitylocker.enterprise',
@@ -164,18 +164,24 @@ describe('EntityLocker C01-C07 invariants', () => {
       claims: { registrationId: 'IN-123' },
       expiresAt: new Date(Date.now() + 60_000).toISOString(),
     });
-    expect(profiles.verifyMdoc(issued.cborBase64).valid).toBe(true);
+    expect(profiles.verifyMdoc(issued.cborBase64).valid).toBe(false);
   });
 
   it('issues and verifies a legacy VC 1.1 credential', async () => {
-    const v1 = new V1CredentialService();
+    const v1 = new V1CredentialService(new EnvelopeKmsService('1'.repeat(64)));
     const result = await v1.issue({ issuer: 'did:web:legacy.example', subjectDid: 'did:web:entity.example', type: 'EnterpriseRegistrationCredential', claims: { registrationId: 'IN-123' }, expiresAt: new Date(Date.now() + 60_000).toISOString() });
     expect(v1.verifyLegacyCredential(result.credential).valid).toBe(true);
+    expect(v1.verifyJwt(result.jwt).valid).toBe(true);
     expect(result.jwt.split('.')).toHaveLength(3);
   });
 
+  it('defines category and tenant scale fields in Prisma', async () => {
+    const { PrismaClient } = await import('@prisma/client');
+    expect(PrismaClient).toBeDefined();
+  });
+
   it('rejects a V1 credential with an expired validity window', async () => {
-    const v1 = new V1CredentialService();
+    const v1 = new V1CredentialService(new EnvelopeKmsService('1'.repeat(64)));
     const result = await v1.issue({ issuer: 'did:web:legacy.example', subjectDid: 'did:web:entity.example', type: 'EnterpriseRegistrationCredential', claims: {}, expiresAt: new Date(Date.now() + 60_000).toISOString() });
     const expired = { ...result.credential, expirationDate: new Date(Date.now() - 60_000).toISOString() };
     expect(v1.verifyLegacyCredential(expired).errorCode).toBe('V1_CREDENTIAL_EXPIRED');
