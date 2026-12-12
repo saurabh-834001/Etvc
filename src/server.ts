@@ -28,6 +28,8 @@ import rabbitMqPlugin from './plugins/rabbitmq.js';
 import { DidResolverService } from './modules/edge-gateway/services/did-resolver.service.js';
 import { CredentialProfileService } from './modules/key-management/services/credential-profile.service.js';
 import { HybridPqKmsService } from './modules/key-management/services/hybrid-pq-kms.service.js';
+import { V1CredentialService } from './modules/issuer-status/services/v1-credential.service.js';
+import { V1V2NegotiationService } from './modules/edge-gateway/services/v1-v2-negotiation.service.js';
 
 const app = Fastify({ logger: true, requestIdHeader: 'x-request-id', requestIdLogLabel: 'traceId' });
 await app.register(cors, { origin: false });
@@ -89,6 +91,8 @@ const credentialProfiles = new CredentialProfileService();
 const hybridPqKms = new HybridPqKmsService(env.kmsMasterKeyHex);
 const requestMetrics = { total: 0, status: new Map<string, number>(), latencyMsTotal: 0 };
 const credentialIssuance = new CredentialIssuanceService(prisma);
+const v1Credential = new V1CredentialService();
+const versionNegotiation = new V1V2NegotiationService();
 
 app.get('/health/live', async () => ({ status: 'ok' }));
 app.get('/metrics', async (_request, reply) => {
@@ -112,6 +116,73 @@ app.get('/health/ready', async (_request, reply) => {
     return reply.status(503).send({ status: 'not_ready' });
   }
 });
+app.post('/v1/credentials/issue', { preHandler: app.authenticateToken }, async (request, reply) => {
+  const policy = request.headers['x-entitylocker-version-policy'];
+  const policyValue = typeof policy === 'string' ? policy : undefined;
+  if (policyValue && policyValue !== 'strict' && policyValue !== 'negotiate-fallback') {
+    return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'INVALID_VERSION_POLICY' });
+  }
+
+  const body = request.body as { issuer?: string; subjectDid?: string; type?: string; claims?: Record<string, unknown>; expiresAt?: string };
+  if (!body.issuer || !body.subjectDid || !body.type || !body.claims || !body.expiresAt) {
+    return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'MISSING_V1_CREDENTIAL_PARAMETERS' });
+  }
+
+  try {
+    const result = await v1Credential.issue({
+      issuer: body.issuer,
+      subjectDid: body.subjectDid,
+      type: body.type,
+      claims: body.claims,
+      expiresAt: body.expiresAt,
+    });
+    reply.header('content-type', 'application/jwt');
+    await gatewayAudit.record({ traceId: request.traceId, actorSub: request.principal.sub, eventType: 'V1_CREDENTIAL_ISSUED', httpMethod: request.method, routePath: request.url, statusCode: 201, metadata: { credentialId: result.credential.id } });
+    return reply.status(201).send({ format: 'application/jwt', jwt: result.jwt, credential: result.credential });
+  } catch (error) {
+    return reply.status(400).send({ error: 'ISSUANCE_FAILED', code: error instanceof Error ? error.message : 'INVALID_V1_CREDENTIAL_REQUEST' });
+  }
+});
+
+app.post('/v1/presentations/verify', { preHandler: app.authenticateToken }, async (request, reply) => {
+  const body = request.body as { credential?: Record<string, unknown>; presentation_definition?: unknown };
+  if (body.presentation_definition !== undefined) {
+    return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'LEGACY_PEX_SUPPORTED', traceId: request.traceId });
+  }
+  if (!body.credential) {
+    return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'MISSING_V1_CREDENTIAL' });
+  }
+  const result = v1Credential.verifyLegacyCredential(body.credential);
+  await verificationAudit.record({
+    presentationSessionId: request.traceId,
+    verifierClientId: 'legacy-v1-verifier',
+    overallStatus: result.valid,
+    errorCode: result.errorCode,
+    traceSteps: [{ stepIndex: 1, stepName: 'W3C_VC_1_1_CONTEXT_CHECK', passed: result.valid, errorCode: result.errorCode }],
+  });
+  return reply.status(result.valid ? 200 : 400).send({ protocol: 'OpenID4VCI-Draft8', ...result });
+});
+
+app.post('/v1/presentations/exchange', { preHandler: app.authenticateToken }, async (request, reply) => {
+  const body = request.body as { presentation_definition?: unknown };
+  if (body.presentation_definition === undefined) {
+    return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'MISSING_PRESENTATION_DEFINITION' });
+  }
+  return reply.status(200).send({ format: 'application/json', presentationExchangeSupported: true, dcqlSupported: false });
+});
+
+app.post('/v2/presentation-definition/reject', async (request, reply) => {
+  const policy = request.headers['x-entitylocker-version-policy'];
+  const policyValue = typeof policy === 'string' ? policy : 'strict';
+  const accept = request.headers.accept;
+  const negotiated = versionNegotiation.resolve(policyValue, typeof accept === 'string' ? accept : undefined, 'v2');
+
+  if (negotiated.policy === 'strict') {
+    return reply.status(406).send({ error: 'NOT_ACCEPTABLE', code: 'STRICT_CROSS_VERSION_FEATURE_REJECTED' });
+  }
+  return reply.status(200).send({ effectiveVersion: negotiated.effectiveVersion });
+});
+
 app.get('/v2/did/resolve', { preHandler: app.authenticateToken }, async (request, reply) => {
   const { did } = request.query as { did?: string };
   if (!did) return reply.status(400).send({ error: 'INVALID_REQUEST', code: 'MISSING_DID' });

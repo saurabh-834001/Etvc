@@ -13,6 +13,8 @@ import { WalletDelegationService } from '../src/modules/wallet-delegation/servic
 import { QuorumCeremonyService } from '../src/modules/vault-observability/services/quorum-ceremony.service.js';
 import { CredentialProfileService } from '../src/modules/key-management/services/credential-profile.service.js';
 import { HybridPqKmsService } from '../src/modules/key-management/services/hybrid-pq-kms.service.js';
+import { V1CredentialService } from '../src/modules/issuer-status/services/v1-credential.service.js';
+import { V1V2NegotiationService } from '../src/modules/edge-gateway/services/v1-v2-negotiation.service.js';
 
 describe('EntityLocker C01-C07 invariants', () => {
   it('consumes c_nonce once', async () => {
@@ -157,6 +159,26 @@ describe('EntityLocker C01-C07 invariants', () => {
       expiresAt: new Date(Date.now() + 60_000).toISOString(),
     });
     expect(profiles.verifyMdoc(issued.cborBase64).valid).toBe(true);
+  });
+
+  it('issues and verifies a legacy VC 1.1 credential', async () => {
+    const v1 = new V1CredentialService();
+    const result = await v1.issue({ issuer: 'did:web:legacy.example', subjectDid: 'did:web:entity.example', type: 'EnterpriseRegistrationCredential', claims: { registrationId: 'IN-123' }, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+    expect(v1.verifyLegacyCredential(result.credential).valid).toBe(true);
+    expect(result.jwt.split('.')).toHaveLength(3);
+  });
+
+  it('rejects a V1 credential with an expired validity window', async () => {
+    const v1 = new V1CredentialService();
+    const result = await v1.issue({ issuer: 'did:web:legacy.example', subjectDid: 'did:web:entity.example', type: 'EnterpriseRegistrationCredential', claims: {}, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+    const expired = { ...result.credential, expirationDate: new Date(Date.now() - 60_000).toISOString() };
+    expect(v1.verifyLegacyCredential(expired).errorCode).toBe('V1_CREDENTIAL_EXPIRED');
+  });
+
+  it('negotiates V1 fallback only for negotiate-fallback policy', () => {
+    const negotiation = new V1V2NegotiationService();
+    expect(negotiation.resolve('strict', 'application/json', 'v2').effectiveVersion).toBe('v2');
+    expect(negotiation.resolve('negotiate-fallback', 'application/json', 'v2').effectiveVersion).toBe('v1');
   });
 
   it('requires both Ed25519 and ML-DSA-65 signatures', () => {

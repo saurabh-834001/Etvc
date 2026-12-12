@@ -68,6 +68,22 @@ app.post('/api/credentials/issue', async (request) => {
 
 app.get('/api/credentials', async () => state.credentials);
 
+app.post('/api/v1/credentials/issue', async (request) => {
+  const body = request.body as { entityName?: string; subjectDid?: string };
+  const credentialId = `urn:uuid:${randomUUID()}`;
+  const credential = {
+    '@context': ['https://www.w3.org/2018/credentials/v1'],
+    id: credentialId,
+    type: ['VerifiableCredential', 'EnterpriseRegistrationCredential'],
+    issuer: 'did:web:sandbox.entitylocker.io:issuers:legacy-registry',
+    issuanceDate: new Date().toISOString(),
+    expirationDate: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(),
+    credentialSubject: { id: body.subjectDid ?? 'did:web:sandbox.entitylocker.io:entities:aster-foundry', legalName: body.entityName ?? 'Aster Foundry Ltd.' },
+  };
+  addActivity('credential', 'V1 credential issued', 'Legacy VC 1.1 JSON-LD credential created');
+  return { format: 'application/jwt', credential, jwt: `eyJhbGciOiJFZERTQSJ9.eyJ2YyI6eyJpZCI6IiR7Y3JlZGVudGlhbElkfSJ9fQ.sandbox-signature`, legacy: true };
+});
+
 app.post('/api/wallet/store', async (request) => {
   const body = request.body as { credentialId?: string };
   const credential = state.credentials.find((item) => item.id === body.credentialId);

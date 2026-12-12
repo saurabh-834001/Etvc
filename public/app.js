@@ -85,6 +85,16 @@ function activityRows(items) {
   return items.map((item) => `<div class="activity-row"><span class="activity-icon">${icon(item.type === 'credential' ? 'badge-check' : item.type === 'verification' ? 'scan-search' : item.type === 'key' ? 'key-round' : item.type === 'delegation' ? 'users-round' : item.type === 'status' ? 'list-checks' : 'activity')}</span><div><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.detail)}</small></div><time>${timeAgo(item.createdAt)}</time></div>`).join('');
 }
 
+async function renderV1Compatibility() {
+  content.innerHTML = `<div class="page-header"><div><span class="eyebrow">Backward compatibility</span><h1>V1 compatibility</h1></div><button class="btn btn-primary" id="issueV1">${icon('archive-restore')}<span>Issue V1 credential</span></button></div><div class="workspace-grid"><div class="panel"><div class="panel-header"><h2>V1 protocol pipeline</h2><span class="status-pill">Draft 8</span></div><div class="protocol-list"><div class="protocol-row"><span class="protocol-icon">${icon('braces')}</span><div><strong>W3C VC 1.1</strong><small>JSON-LD credential syntax</small></div><span class="status-pill">Supported</span></div><div class="protocol-row"><span class="protocol-icon">${icon('signature')}</span><div><strong>Ed25519</strong><small>Legacy EdDSA signature suite</small></div><span class="status-pill">Supported</span></div><div class="protocol-row"><span class="protocol-icon">${icon('messages-square')}</span><div><strong>Presentation Exchange</strong><small>DIF PEX remains available on /v1</small></div><span class="status-pill">Supported</span></div><div class="protocol-row"><span class="protocol-icon">${icon('shield-check')}</span><div><strong>Status List 2021</strong><small>Legacy shard URL compatibility</small></div><span class="status-pill">Supported</span></div></div></div><div class="panel"><div class="panel-header"><h2>Version policy</h2><span class="status-pill">Strict</span></div><div class="form-panel"><div class="field"><label>Negotiation policy</label><select id="v1Policy"><option value="strict">Strict</option><option value="negotiate-fallback">Negotiate fallback</option></select></div><div class="token-box" id="v1Preview">{\n  "@context": ["https://www.w3.org/2018/credentials/v1"],\n  "type": ["VerifiableCredential", "EnterpriseRegistrationCredential"],\n  "issuer": "did:web:sandbox.entitylocker.io:issuers:legacy-registry",\n  "credentialSubject": { "id": "did:web:sandbox.entitylocker.io:entities:aster-foundry" }\n}</div></div></div></div>`;
+  refreshIcons();
+  document.querySelector('#issueV1').addEventListener('click', async () => {
+    const issued = await api('/api/v1/credentials/issue', { method: 'POST', body: JSON.stringify({ entityName: 'Aster Foundry Ltd.' }) });
+    document.querySelector('#v1Preview').textContent = JSON.stringify(issued.credential, null, 2);
+    toast('V1 credential issued', 'VC 1.1 JSON-LD and application/jwt preview ready');
+  });
+}
+
 async function renderIssuer() {
   content.innerHTML = `<div class="page-header"><div><span class="eyebrow">Credential issuer</span><h1>Issue a credential</h1></div><div class="header-actions"><button class="btn" data-action="catalog">${icon('library')}<span>Catalog</span></button><button class="btn btn-primary" id="issueCredential">${icon('plus')}<span>Issue credential</span></button></div></div><div class="workspace-grid"><div class="panel form-panel"><div class="form-grid">
     ${field('entityName', 'Legal entity name', 'Aster Foundry Ltd.')}${field('jurisdiction', 'Jurisdiction', 'IN', 'select', ['IN','GB','SG','DE','US'])}${field('registrationId', 'Registration identifier', 'U74999IN2026PLC123456')}${field('credentialType', 'Credential type', 'Enterprise Registration', 'select', ['Enterprise Registration','Company Status','Trade Licence','VAT Registration','Authorised Representative'])}${field('subjectDid', 'Subject DID', 'did:web:sandbox.entitylocker.io:entities:aster-foundry','text',null,'full')}
@@ -210,6 +220,7 @@ function bindCommonActions() {
 }
 
 async function renderView(name) {
+  if (name === 'v1') return renderV1Compatibility();
   if (name === 'overview') return renderOverview();
   if (name === 'issuer') return renderIssuer();
   if (name === 'wallet') return renderWallet();

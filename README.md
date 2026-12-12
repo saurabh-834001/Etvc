@@ -35,6 +35,10 @@ Production-oriented modular monolith for enterprise Verifiable Credentials.
 - `POST /v2/keys` - generate an active envelope key (OIDC/DPoP bearer required)
 - `POST /v2/signing-policy/evaluate` - evaluate a DSA policy (OIDC/DPoP bearer required)
 - `GET /.well-known/did.json` - public DID document
+- `POST /v1/credentials/issue` - issue VC 1.1 JSON-LD and `application/jwt` credentials with Ed25519
+- `POST /v1/presentations/verify` - verify legacy VC 1.1 credentials
+- `POST /v1/presentations/exchange` - DIF Presentation Exchange for V1 clients
+- `POST /v2/presentation-definition/reject` - apply strict or negotiate-fallback version policy
 
 ## Security configuration
 
