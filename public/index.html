@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>EntityLocker Sandbox</title>
+  <meta name="theme-color" content="#0b1713">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/vendor/lucide/lucide.min.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar" id="sidebar">
+      <a class="brand" href="#overview" aria-label="EntityLocker home">
+        <span class="brand-mark"><i data-lucide="shield-check"></i></span>
+        <span><strong>EntityLocker</strong><small>Developer Sandbox</small></span>
+      </a>
+
+      <nav class="nav" aria-label="Sandbox navigation">
+        <button class="nav-item active" data-view="overview"><i data-lucide="layout-dashboard"></i><span>Overview</span></button>
+        <button class="nav-item" data-view="issuer"><i data-lucide="badge-check"></i><span>Issuer</span><b>4</b></button>
+        <button class="nav-item" data-view="wallet"><i data-lucide="wallet-cards"></i><span>Enterprise wallet</span></button>
+        <button class="nav-item" data-view="verifier"><i data-lucide="scan-search"></i><span>Verifier</span></button>
+        <button class="nav-item" data-view="delegation"><i data-lucide="users-round"></i><span>Delegation</span></button>
+        <button class="nav-item" data-view="status"><i data-lucide="list-checks"></i><span>Status & revocation</span></button>
+        <button class="nav-item" data-view="keys"><i data-lucide="key-round"></i><span>Key management</span></button>
+        <button class="nav-item" data-view="vault"><i data-lucide="vault"></i><span>Certificate vault</span></button>
+      </nav>
+
+      <div class="environment">
+        <span class="environment-dot"></span>
+        <div><small>Environment</small><strong>Sandbox</strong></div>
+        <button class="icon-button" title="Environment settings" aria-label="Environment settings"><i data-lucide="settings-2"></i></button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <button class="icon-button menu-button" id="menuButton" title="Open menu" aria-label="Open menu"><i data-lucide="menu"></i></button>
+        <div class="entity-switcher">
+          <span class="entity-avatar">AF</span>
+          <div><small>Working entity</small><strong>Aster Foundry Ltd.</strong></div>
+          <i data-lucide="chevron-down"></i>
+        </div>
+        <div class="topbar-actions">
+          <span class="api-state"><span></span> API operational</span>
+          <button class="icon-button" title="Notifications" aria-label="Notifications"><i data-lucide="bell"></i><b class="notification-dot"></b></button>
+          <button class="icon-button" title="Open docs" aria-label="Open docs"><i data-lucide="book-open"></i></button>
+          <span class="user-avatar">SA</span>
+        </div>
+      </header>
+
+      <section class="content" id="content"></section>
+    </main>
+  </div>
+
+  <div class="toast-region" id="toastRegion" aria-live="polite"></div>
+  <div class="modal-backdrop" id="modalBackdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="modal-header"><div><small id="modalEyebrow">Sandbox action</small><h2 id="modalTitle">Action</h2></div><button class="icon-button" id="modalClose" title="Close" aria-label="Close"><i data-lucide="x"></i></button></div>
+      <div class="modal-body" id="modalBody"></div>
+    </div>
+  </div>
+</body>
+</html>

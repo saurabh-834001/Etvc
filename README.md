@@ -39,4 +39,16 @@ Production-oriented modular monolith for enterprise Verifiable Credentials.
 ## Security configuration
 
 Production startup fails when required secrets or master keys are missing or malformed. `OIDC_JWKS_URI` must point to the issuer JWKS endpoint. PostgreSQL and Redis are mandatory readiness dependencies.
+
+## Interactive sandbox
+
+Run the standalone in-memory sandbox without PostgreSQL, Redis, RabbitMQ, Docker, or OIDC infrastructure:
+
+```bash
+npm install
+npm run sandbox
+```
+
+Open `http://localhost:4173`. The sandbox includes issuer, enterprise wallet, verifier, delegation, status, key management, certificate vault, activity, and metrics workflows. Sandbox state resets when the process restarts.
+
 # Etvc

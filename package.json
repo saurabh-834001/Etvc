@@ -13,6 +13,8 @@
     "start": "node --import ./dist/instrumentation.js dist/server.js",
     "test": "vitest run",
     "smoke:e2e": "tsx scripts/smoke-e2e.ts",
+    "sandbox": "tsx src/sandbox-server.ts",
+    "sandbox:dev": "tsx watch src/sandbox-server.ts",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate deploy"
   },
@@ -21,6 +23,7 @@
     "@fastify/helmet": "^12.0.1",
     "@fastify/rate-limit": "^10.1.1",
     "@fastify/sensible": "^6.0.1",
+    "@fastify/static": "^11.0.0",
     "@noble/post-quantum": "^0.8.0",
     "@opentelemetry/api": "^1.10.0",
     "@opentelemetry/auto-instrumentations-node": "^0.84.1",
@@ -37,6 +40,7 @@
     "fastify-plugin": "^5.0.1",
     "ioredis": "^5.4.2",
     "jose": "^6.0.8",
+    "lucide": "^1.91.0",
     "pino": "^9.6.0",
     "pino-pretty": "^13.0.0"
   },
