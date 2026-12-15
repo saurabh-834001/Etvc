@@ -292,6 +292,7 @@ model DgftDiaIssuance {
   status                   DgftIssuanceStatus  @default(OFFER_CREATED)
   preAuthorizedCodeHash    String
   preAuthorizedCode        String?
+  txCodeHash               String?
   accessTokenHash          String?
   nonce                    String?
   nonceExpiresAt           DateTime?

@@ -1,12 +1,16 @@
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 
 export interface CredentialOffer {
-  credentialIssuer: string;
-  credentialConfigurationIds: string[];
+  credential_issuer: string;
+  credential_configuration_ids: string[];
   grants: {
     'urn:ietf:params:oauth:grant-type:pre-authorized_code': {
       'pre-authorized_code': string;
-      tx_code_required: boolean;
+      tx_code?: {
+        input_mode: 'numeric' | 'text';
+        length?: number;
+        description?: string;
+      };
     };
   };
 }
@@ -45,12 +49,12 @@ export class OpenId4VciService {
     }
 
     return {
-      credentialIssuer: params.credentialIssuer,
-      credentialConfigurationIds: [params.credentialConfigurationId],
+      credential_issuer: params.credentialIssuer,
+      credential_configuration_ids: [params.credentialConfigurationId],
       grants: {
         'urn:ietf:params:oauth:grant-type:pre-authorized_code': {
           'pre-authorized_code': code,
-          tx_code_required: Boolean(params.txCode),
+          ...(params.txCode ? { tx_code: { input_mode: 'numeric' as const, length: params.txCode.length } } : {}),
         },
       },
     };

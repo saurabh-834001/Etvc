@@ -1,5 +1,6 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto';
 import type { DgftAdapter } from './dgft-adapter.service.js';
+import { multibaseEd25519ToJwk } from './dgft-adapter.service.js';
 import { CredentialProfileService } from '../../modules/key-management/services/credential-profile.service.js';
 
 export class DgftIntegrationError extends Error {
@@ -157,7 +158,7 @@ export class DgftIntegrationService {
     const challenge = connection.challenges.find((item: any) => item.challengeId === challengeId);
     if (!challenge || challenge.consumedAt || challenge.expiresAt <= new Date()) throw this.error('REPLAY_DETECTED');
 
-    const proofValid = await this.adapter.verifyProof({ proof }, key.public_key);
+    const proofValid = await this.adapter.verifyProof({ proof, expectedChallenge: challenge.challenge }, key.public_key);
     if (!proofValid) throw this.error('PROOF_INVALID');
 
     const iecDid = `did:web:www.egtf.dgft.gov.in:UAT_CP:iec:${connection.iec}`;
@@ -187,6 +188,7 @@ export class DgftIntegrationService {
     const issuanceId = `ISS-${randomBytes(6).toString('hex').toUpperCase()}`;
     const offerId = `OFR-${randomBytes(6).toString('hex').toUpperCase()}`;
     const preAuthorizedCode = randomBytes(32).toString('base64url');
+    const txCode = String(randomInt(100000, 1000000));
     const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
     const holderDid = connection.iecDid ?? `did:web:www.egtf.dgft.gov.in:UAT_CP:iec:${connection.iec}`;
 
@@ -208,6 +210,7 @@ export class DgftIntegrationService {
         status: 'OFFER_CREATED',
         preAuthorizedCodeHash: createHash('sha256').update(preAuthorizedCode).digest('hex'),
         preAuthorizedCode,
+        txCodeHash: createHash('sha256').update(txCode).digest('hex'),
         expiresAt,
       },
     });
@@ -254,6 +257,7 @@ export class DgftIntegrationService {
     if (!issuance) throw this.error('TRANSACTION_NOT_FOUND');
     if (issuance.expiresAt <= new Date()) throw this.error('TRANSACTION_EXPIRED');
     if (issuance.status !== 'OFFER_RETRIEVED') throw this.error('STATE_CONFLICT');
+    if (!issuance.txCodeHash || createHash('sha256').update(txCode).digest('hex') !== issuance.txCodeHash) throw this.error('PROOF_CONTEXT_INVALID');
     const accessToken = randomBytes(32).toString('base64url');
     await this.prisma.dgftDiaIssuance.update({ where: { id: issuance.id }, data: { status: 'TOKEN_ISSUED', accessTokenHash: createHash('sha256').update(accessToken).digest('hex') } });
     return { access_token: accessToken, token_type: 'Bearer', expires_in: 300 };
@@ -292,7 +296,11 @@ export class DgftIntegrationService {
 
     await this.prisma.dgftDiaIssuance.update({ where: { id: issuance.id }, data: { status: 'ISSUING', nonceConsumedAt: new Date() } });
     const sdJwt = new CredentialProfileService();
-    const credential = await sdJwt.issueSdJwt({ issuer: 'did:web:www.egtf.dgft.gov.in:UAT_CP:iec', subject: issuance.holderDid, claims: { iec: issuance.iec, credentialConfigurationId: issuance.credentialConfigurationId }, expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString() });
+    const holderJwk = issuance.walletConnection.publicKeyMultibase?.startsWith('z')
+      ? multibaseEd25519ToJwk(issuance.walletConnection.publicKeyMultibase)
+      : undefined;
+    if (!holderJwk) throw this.error('KEY_FORMAT_INVALID');
+    const credential = await sdJwt.issueSdJwt({ issuer: 'did:web:www.egtf.dgft.gov.in:UAT_CP:iec', subject: issuance.holderDid, claims: { iec: issuance.iec, credentialConfigurationId: issuance.credentialConfigurationId }, expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(), vct: 'https://www.egtf.dgft.gov.in/UAT_CP/credentials/IEC_DIA', cnfJwk: holderJwk });
     const notificationId = `NTF-${randomBytes(6).toString('hex').toUpperCase()}`;
     await this.prisma.dgftDiaIssuance.update({ where: { id: issuance.id }, data: { status: 'ISSUED', notificationId, issuedAt: new Date() } });
     const response = { credentials: [{ credential: credential.compact }], notification_id: notificationId };
@@ -316,7 +324,7 @@ export class DgftIntegrationService {
     const walletReceipt = typeof body.wallet_receipt === 'string' ? body.wallet_receipt : '';
     if (!receiptJti || !walletReceipt) throw this.error('PROOF_INVALID');
     if (!issuance.walletConnection.publicKeyMultibase) throw this.error('POLICY_VIOLATION');
-    const receiptValid = await this.adapter.verifyProof({ proof: { action: 'iec.dia.wallet.receipt', transaction_id: issuanceId, jti: receiptJti, aud: 'https://www.egtf.dgft.gov.in', iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 120, challenge: walletReceipt } }, issuance.walletConnection.publicKeyMultibase);
+    const receiptValid = await this.adapter.verifyProof({ proof: { action: 'iec.dia.wallet.receipt', transaction_id: issuanceId, notification_id: String(body.notification_id), challenge: walletReceipt } }, issuance.walletConnection.publicKeyMultibase);
     if (!receiptValid) throw this.error('PROOF_INVALID');
 
     const storedAt = new Date();

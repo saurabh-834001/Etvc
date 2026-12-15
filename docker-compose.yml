@@ -7,7 +7,7 @@ services:
       POSTGRES_DB: entitylocker
     expose: ["5432"]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d entitylocker"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -34,11 +34,20 @@ services:
   app:
     build: .
     ports: ["3000:3000"]
-    env_file: [.env.example]
     environment:
+      NODE_ENV: production
       DATABASE_URL: postgresql://${POSTGRES_USER:-entitylocker_app}:${POSTGRES_PASSWORD}@postgres:5432/entitylocker?schema=public
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
       RABBITMQ_URL: amqp://${RABBITMQ_USER:-entitylocker_app}:${RABBITMQ_PASSWORD}@rabbitmq:5672
+      OIDC_ISSUER: ${OIDC_ISSUER:?OIDC_ISSUER_REQUIRED}
+      OIDC_AUDIENCE: ${OIDC_AUDIENCE:-entitylocker-api}
+      OIDC_JWKS_URI: ${OIDC_JWKS_URI:?OIDC_JWKS_URI_REQUIRED}
+      KMS_MASTER_KEY_HEX: ${KMS_MASTER_KEY_HEX:?KMS_MASTER_KEY_HEX_REQUIRED}
+      VAULT_MASTER_KEY_HEX: ${VAULT_MASTER_KEY_HEX:?VAULT_MASTER_KEY_HEX_REQUIRED}
+      MAKER_CHECKER_SECRET: ${MAKER_CHECKER_SECRET:?MAKER_CHECKER_SECRET_REQUIRED}
+      STATUS_WEBHOOK_SECRET: ${STATUS_WEBHOOK_SECRET:?STATUS_WEBHOOK_SECRET_REQUIRED}
+      STATUS_PRF_SALT_HEX: ${STATUS_PRF_SALT_HEX:?STATUS_PRF_SALT_HEX_REQUIRED}
+      TRUST_ANCHOR_JWK_JSON: ${TRUST_ANCHOR_JWK_JSON:?TRUST_ANCHOR_JWK_JSON_REQUIRED}
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }

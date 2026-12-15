@@ -35,36 +35,55 @@ export class DgftAdapter implements IntegrationAdapter {
   }
 
   async verifyProof(payload: Record<string, unknown>, publicKey: string): Promise<boolean> {
-    const proof = payload.proof as { challenge?: string; signature?: string; challenge_id?: string; aud?: string; action?: string; iat?: number; exp?: number; jti?: string } | undefined;
-    if (!proof?.challenge || !proof.signature || !proof.challenge_id || !proof.jti) return false;
-    if (proof.aud !== 'https://www.egtf.dgft.gov.in') return false;
-    if (!['iec.key.register', 'iec.dia.holder.proof', 'iec.dia.wallet.receipt'].includes(proof.action ?? '')) return false;
-    const now = Math.floor(Date.now() / 1000);
-    if (typeof proof.iat !== 'number' || typeof proof.exp !== 'number' || proof.iat > now + 60 || proof.exp < now) return false;
+    const proof = payload.proof as { challenge?: string; challenge_id?: string; nonce?: string; credential_configuration_id?: string; holder_did?: string; transaction_id?: string; notification_id?: string; action?: string } | undefined;
+    if (!proof?.challenge || typeof proof.challenge !== 'string') return false;
 
     try {
-      const canonicalPayload = {
-        challenge_id: proof.challenge_id,
-        challenge: proof.challenge,
-        aud: proof.aud,
-        action: proof.action,
-        iat: proof.iat,
-        exp: proof.exp,
-        jti: proof.jti,
-        nonce: (proof as Record<string, unknown>).nonce,
-        credential_configuration_id: (proof as Record<string, unknown>).credential_configuration_id,
-        holder_did: (proof as Record<string, unknown>).holder_did,
-        transaction_id: (proof as Record<string, unknown>).transaction_id,
-      };
-      const canonical = Buffer.from(JSON.stringify(canonicalPayload));
+      const parts = proof.challenge.split('.');
+      if (parts.length !== 3) return false;
+      const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')) as { alg?: string; typ?: string };
+      if (header.alg !== 'EdDSA') return false;
+      if (header.typ !== 'openid4vci-proof+jwt' && header.typ !== 'JWT') return false;
+      const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as Record<string, unknown>;
+      if (claims.aud !== 'https://www.egtf.dgft.gov.in') return false;
+      if (!['iec.key.register', 'iec.dia.holder.proof', 'iec.dia.wallet.receipt'].includes(String(claims.action))) return false;
+      if (claims.action !== proof.action) return false;
+      if (typeof claims.iat !== 'number' || typeof claims.exp !== 'number' || typeof claims.jti !== 'string' || !claims.jti) return false;
+      const now = Math.floor(Date.now() / 1000);
+      if (claims.iat > now + 60 || claims.exp < now) return false;
+
+      if (claims.action === 'iec.key.register') {
+        if (typeof claims.challenge_id !== 'string' || claims.challenge_id !== proof.challenge_id) return false;
+        if (typeof payload.expectedChallenge === 'string' && claims.challenge !== payload.expectedChallenge) return false;
+      } else if (claims.action === 'iec.dia.holder.proof') {
+        if (claims.nonce !== proof.nonce || claims.credential_configuration_id !== proof.credential_configuration_id || claims.holder_did !== proof.holder_did) return false;
+      } else if (claims.action === 'iec.dia.wallet.receipt') {
+        if (claims.transaction_id !== proof.transaction_id || typeof proof.notification_id !== 'string') return false;
+        if (claims.notification_id !== proof.notification_id) return false;
+      }
+
       const key = publicKey.startsWith('-----BEGIN')
         ? createPublicKey(publicKey)
         : createPublicKey({ key: multibaseEd25519ToSpki(publicKey), format: 'der', type: 'spki' });
-      return verifySignature(null, canonical, key, Buffer.from(proof.signature, 'base64url'));
+      return verifySignature(null, Buffer.from(`${parts[0]}.${parts[1]}`), key, Buffer.from(parts[2], 'base64url'));
     } catch {
       return false;
     }
   }
+}
+
+export function multibaseEd25519ToJwk(multibase: string): Record<string, unknown> {
+  if (!multibase.startsWith('z')) throw new Error('KEY_FORMAT_INVALID');
+  const raw = base58Decode(multibase.slice(1));
+  if (raw.length !== 32) throw new Error('KEY_FORMAT_INVALID');
+  return { kty: 'OKP', crv: 'Ed25519', x: raw.toString('base64url') };
+}
+
+export function formatDidVerificationMethodId(did: string, keyId: string): string {
+  if (!did || !keyId) throw new Error('INVALID_DID_VERIFICATION_METHOD');
+  const fragment = keyId.startsWith('#') ? keyId : `#${keyId}`;
+  if (!/^#[A-Za-z0-9._~-]+$/.test(fragment)) throw new Error('INVALID_DID_VERIFICATION_METHOD');
+  return `${did}${fragment}`;
 }
 
 function multibaseEd25519ToSpki(multibase: string): Buffer {

@@ -10,7 +10,9 @@ export class CredentialProfileService {
     subject: string;
     claims: Record<string, unknown>;
     expiresAt: string;
-  }): Promise<{ format: 'vc+sd-jwt'; compact: string; disclosures: string[] }> {
+    vct?: string;
+    cnfJwk?: Record<string, unknown>;
+  }): Promise<{ format: 'vc+sd-jwt'; compact: string; disclosures: string[]; issuerJwk: Record<string, unknown> }> {
     const { privateKey, publicKey } = await generateKeyPair('EdDSA');
     const disclosures = Object.entries(params.claims).map(([name, value]) => {
       const salt = randomBytes(16).toString('base64url');
@@ -23,10 +25,15 @@ export class CredentialProfileService {
       throw new Error('INVALID_SD_JWT_EXPIRY');
     }
 
+    if (!params.vct) throw new Error('MISSING_SD_JWT_VCT');
+    const issuerJwk = await publicKeyToJwk(publicKey);
+    const holderJwk = params.cnfJwk ?? issuerJwk;
     const compact = await new SignJWT({
       iss: params.issuer,
       sub: params.subject,
-      cnf: { jwk: await publicKeyToJwk(publicKey) },
+      vct: params.vct,
+      _sd_alg: 'sha-256',
+      cnf: { jwk: holderJwk },
       _sd: disclosures.map((item) => item.split('~')[0]),
     })
       .setProtectedHeader({ alg: 'EdDSA', typ: 'vc+sd-jwt' })
@@ -34,18 +41,21 @@ export class CredentialProfileService {
       .setExpirationTime(expiresAtEpoch)
       .sign(privateKey);
 
-    return { format: 'vc+sd-jwt', compact: `${compact}~${disclosures.join('~')}`, disclosures };
+    return { format: 'vc+sd-jwt', compact: `${compact}~${disclosures.join('~')}`, disclosures, issuerJwk };
   }
 
-  async verifySdJwt(compact: string): Promise<{ valid: boolean; payload?: Record<string, unknown>; errorCode?: string }> {
+  async verifySdJwt(compact: string, issuerJwk?: Record<string, unknown>): Promise<{ valid: boolean; payload?: Record<string, unknown>; errorCode?: string }> {
     const separator = compact.indexOf('~');
     if (separator < 0) return { valid: false, errorCode: 'MISSING_DISCLOSURES_OR_SIGNATURE' };
     const jwt = compact.slice(0, separator);
     try {
       const unverified = decodeJwt(jwt);
+      if (typeof unverified.vct !== 'string' || unverified.vct.length === 0) return { valid: false, errorCode: 'MISSING_SD_JWT_VCT' };
+      if (unverified._sd_alg !== 'sha-256') return { valid: false, errorCode: 'UNSUPPORTED_SD_ALGORITHM' };
       const cnf = unverified.cnf as { jwk?: Record<string, unknown> } | undefined;
       if (!cnf?.jwk) return { valid: false, errorCode: 'MISSING_HOLDER_JWK' };
-      const key = await importJWK(cnf.jwk, 'EdDSA');
+      const verificationJwk = issuerJwk ?? cnf.jwk;
+      const key = await importJWK(verificationJwk, 'EdDSA');
       const { payload } = await jwtVerify(jwt, key, { algorithms: ['EdDSA'] });
       const disclosureParts = compact.slice(separator + 1).split('~').filter(Boolean);
       for (let index = 0; index < disclosureParts.length; index += 2) {

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { generateKeyPairSync, sign } from 'node:crypto';
 import { NonceGuardService } from '../src/modules/edge-gateway/services/nonce-guard.service.js';
 import { ShardedStatusListService } from '../src/modules/issuer-status/services/sharded-status-list.service.js';
 import { DsaPolicyService } from '../src/modules/wallet-delegation/services/dsa-policy.service.js';
@@ -21,10 +22,21 @@ import { Rfc9162MerkleService } from '../src/modules/issuer-status/services/rfc9
 import { BbsStatusService } from '../src/modules/issuer-status/services/bbs-status.service.js';
 import { SobeV2Service } from '../src/modules/issuer-status/services/sobe-v2.service.js';
 import { MdocCoseService } from '../src/modules/key-management/services/mdoc-cose.service.js';
-import { DgftAdapter } from '../src/integrations/dgft/dgft-adapter.service.js';
+import { DgftAdapter, formatDidVerificationMethodId } from '../src/integrations/dgft/dgft-adapter.service.js';
+import { PlatformObservabilityService } from '../src/modules/vault-observability/services/platform-observability.service.js';
 import { DgftIntegrationService, DgftIntegrationError } from '../src/integrations/dgft/dgft-integration.service.js';
 
 describe('EntityLocker C01-C07 invariants', () => {
+  it('normalizes transaction routes and exports rich bounded metrics', () => {
+    const observability = new PlatformObservabilityService();
+    const route = observability.normalizeRoute('/UAT_CP/btn/wallet-connections/WCON-A1B2C3/status');
+    expect(route).toContain('WCON_{wallet_connection_id}');
+    observability.observeRequest({ method: 'GET', route, statusCode: 409, durationMs: 42.125, traceId: 'trace-1', correlationId: 'corr-1', errorCode: 'STATE_CONFLICT' });
+    const metrics = observability.prometheus();
+    expect(metrics).toContain('entitylocker_http_request_status_total{method="GET",status="409"} 1');
+    expect(metrics).toContain('entitylocker_http_errors_total{route="/UAT_CP/btn/wallet-connections/WCON_{wallet_connection_id}/status",code="STATE_CONFLICT"} 1');
+  });
+
   it('consumes c_nonce once', async () => {
     const values = new Map<string, string>();
     const guard = new NonceGuardService({
@@ -37,11 +49,16 @@ describe('EntityLocker C01-C07 invariants', () => {
     expect(await guard.consumeCNonce(nonce)).toBe(false);
   });
 
-  it('sets and reads a sharded status bit', () => {
+  it('sets and reads a base64url-encoded sharded status bit', () => {
     const status = new ShardedStatusListService('x'.repeat(32));
     const index = status.allocatePseudoRandomIndex('shard-1', 'credential-1');
     const encoded = status.setBit('shard-1', index, true);
     expect(status.isBitRevoked(encoded, index)).toBe(true);
+    expect(encoded).not.toContain('+');
+    expect(encoded).not.toContain('/');
+    expect(encoded).not.toContain('=');
+    const entry = status.createCredentialStatus({ credentialId: 'urn:uuid:credential-1', statusPurpose: 'revocation', statusListIndex: index, statusListCredential: 'https://issuer.example/status-lists/shard-1' });
+    expect(entry).toMatchObject({ type: 'BitstringStatusListEntry', statusPurpose: 'revocation', statusListIndex: String(index) });
   });
 
   it('enforces DSA limits and dual approval', () => {
@@ -153,8 +170,9 @@ describe('EntityLocker C01-C07 invariants', () => {
       subject: 'did:web:holder.example',
       claims: { jurisdiction: 'IN' },
       expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      vct: 'https://entitylocker.example/credentials/EnterpriseRegistration',
     });
-    expect((await profiles.verifySdJwt(issued.compact)).valid).toBe(true);
+    expect((await profiles.verifySdJwt(issued.compact, issued.issuerJwk)).valid).toBe(true);
   });
 
   it('rejects an unsigned legacy mdoc envelope', () => {
@@ -198,6 +216,9 @@ describe('EntityLocker C01-C07 invariants', () => {
   it('consumes an OpenID4VCI pre-authorized code once', async () => {
     const vci = new OpenId4VciService();
     const offer = await vci.createOffer({ credentialIssuer: 'did:web:issuer.example', credentialConfigurationId: 'EnterpriseRegistration', subjectDid: 'did:web:holder.example', txCode: '839201', ttlSeconds: 300 });
+    expect(offer.credential_issuer).toBe('did:web:issuer.example');
+    expect(offer.credential_configuration_ids).toEqual(['EnterpriseRegistration']);
+    expect(offer.grants['urn:ietf:params:oauth:grant-type:pre-authorized_code'].tx_code).toEqual({ input_mode: 'numeric', length: 6 });
     const code = offer.grants['urn:ietf:params:oauth:grant-type:pre-authorized_code']['pre-authorized_code'];
     expect((await vci.exchange(code, '839201')).subjectDid).toBe('did:web:holder.example');
     await expect(vci.exchange(code, '839201')).rejects.toThrow('CONSUMED');
@@ -226,12 +247,45 @@ describe('EntityLocker C01-C07 invariants', () => {
     expect(await bbs.verifyDisclosure(credential, proof, [0, 2], 'sandbox-audience-nonce')).toBe(true);
   });
 
+  it('formats canonical DGFT DID verification-method IDs', () => {
+    expect(formatDidVerificationMethodId('did:web:www.egtf.dgft.gov.in:UAT_CP:iec:AACFN2384G', '#iec-key-2026-01')).toBe('did:web:www.egtf.dgft.gov.in:UAT_CP:iec:AACFN2384G#iec-key-2026-01');
+    expect(formatDidVerificationMethodId('did:web:www.egtf.dgft.gov.in:UAT_CP:iec:AACFN2384G', 'iec-key-2026-01')).toBe('did:web:www.egtf.dgft.gov.in:UAT_CP:iec:AACFN2384G#iec-key-2026-01');
+  });
+
   it('maps DGFT source statuses and errors through Component 08', () => {
     const adapter = new DgftAdapter();
     expect(adapter.mapStatus('CONNECTED')).toBe('COMPLETED');
     expect(adapter.mapStatus('ISSUING')).toBe('PROCESSING');
     expect(adapter.mapStatus('EXPIRED')).toBe('EXPIRED');
     expect(adapter.mapError('REPLAY_DETECTED', 'corr-1').httpStatus).toBe(409);
+  });
+
+  it('verifies a claim-bound DGFT EdDSA proof JWT', async () => {
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const header = Buffer.from(JSON.stringify({ alg: 'EdDSA', typ: 'JWT' })).toString('base64url');
+    const now = Math.floor(Date.now() / 1000);
+    const payload = Buffer.from(JSON.stringify({ action: 'iec.key.register', challenge_id: 'CHAL-1', challenge: 'server-challenge', aud: 'https://www.egtf.dgft.gov.in', iat: now, exp: now + 60, jti: 'proof-jti-1' })).toString('base64url');
+    const signingInput = `${header}.${payload}`;
+    const signature = sign(null, Buffer.from(signingInput), privateKey).toString('base64url');
+    const jwt = `${signingInput}.${signature}`;
+    const pem = publicKey.export({ format: 'pem', type: 'spki' }).toString();
+    const adapter = new DgftAdapter();
+    expect(await adapter.verifyProof({ proof: { action: 'iec.key.register', challenge_id: 'CHAL-1', challenge: jwt }, expectedChallenge: 'server-challenge' }, pem)).toBe(true);
+    expect(await adapter.verifyProof({ proof: { action: 'iec.key.register', challenge_id: 'CHAL-1', challenge: `${jwt}tampered` }, expectedChallenge: 'server-challenge' }, pem)).toBe(false);
+  });
+
+  it('enforces the DGFT pre-authorized transaction code', async () => {
+    const createHash = (await import('node:crypto')).createHash;
+    const txCode = '839201';
+    const txCodeHash = createHash('sha256').update(txCode).digest('hex');
+    const prisma = {
+      dgftDiaIssuance: {
+        findFirst: async () => ({ expiresAt: new Date(Date.now() + 60000), status: 'OFFER_RETRIEVED', txCodeHash }),
+        update: async () => ({}),
+      },
+    };
+    const service = new DgftIntegrationService(prisma, new DgftAdapter());
+    await expect(service.redeemToken('pre-auth-code', 'wrong-code')).rejects.toBeInstanceOf(DgftIntegrationError);
   });
 
   it('creates an idempotent DGFT wallet connection', async () => {

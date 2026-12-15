@@ -36,14 +36,40 @@ export class ShardedStatusListService {
     const bitOffset = 7 - (index % 8);
     if (revoked) buffer[byteIndex] |= 1 << bitOffset;
     else buffer[byteIndex] &= ~(1 << bitOffset);
-    return gzipSync(buffer).toString('base64');
+    return gzipSync(buffer).toString('base64url');
   }
 
-  isBitRevoked(encodedGzipBase64: string, index: number): boolean {
-    const raw = gunzipSync(Buffer.from(encodedGzipBase64, 'base64'));
+  isBitRevoked(encodedGzipBase64Url: string, index: number): boolean {
+    const raw = gunzipSync(Buffer.from(encodedGzipBase64Url, 'base64url'));
     const byteIndex = Math.floor(index / 8);
     const bitOffset = 7 - (index % 8);
     return ((raw[byteIndex] >> bitOffset) & 1) === 1;
+  }
+
+  createCredentialStatus(params: { credentialId: string; statusPurpose: 'revocation' | 'suspension'; statusListIndex: number; statusListCredential: string }): Record<string, unknown> {
+    return {
+      id: `${params.credentialId}#status`,
+      type: 'BitstringStatusListEntry',
+      statusPurpose: params.statusPurpose,
+      statusListIndex: String(params.statusListIndex),
+      statusListCredential: params.statusListCredential,
+    };
+  }
+
+  createStatusListCredential(params: { id: string; issuer: string; statusPurpose: 'revocation' | 'suspension'; encodedList: string }): Record<string, unknown> {
+    return {
+      '@context': ['https://www.w3.org/ns/credentials/v2'],
+      id: params.id,
+      type: ['VerifiableCredential', 'BitstringStatusListCredential'],
+      issuer: params.issuer,
+      validFrom: new Date().toISOString(),
+      credentialSubject: {
+        id: `${params.id}#list`,
+        type: 'BitstringStatusList',
+        statusPurpose: params.statusPurpose,
+        encodedList: params.encodedList,
+      },
+    };
   }
 
   verifyWebhookSignature(rawPayload: string, providedHexSignature: string): boolean {

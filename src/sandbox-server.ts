@@ -5,8 +5,13 @@ import helmet from '@fastify/helmet';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { PlatformObservabilityService } from './modules/vault-observability/services/platform-observability.service.js';
+import { CredentialProfileService } from './modules/key-management/services/credential-profile.service.js';
+import { EnvelopeKmsService } from './modules/key-management/services/envelope-kms.service.js';
+import { V1CredentialService } from './modules/issuer-status/services/v1-credential.service.js';
 
-const app = Fastify({ logger: true });
+const app = Fastify({ logger: true, requestIdHeader: 'x-request-id' });
+const observability = new PlatformObservabilityService();
 await app.register(cors, { origin: true });
 await app.register(helmet, { contentSecurityPolicy: false });
 
@@ -17,6 +22,30 @@ await app.register(staticPlugin, {
   prefix: '/vendor/lucide/',
   decorateReply: false,
 });
+
+const credentialProfiles = new CredentialProfileService();
+const sandboxKms = new EnvelopeKmsService('1'.repeat(64));
+const legacyCredentials = new V1CredentialService(sandboxKms);
+
+app.addHook('onRequest', async (request, reply) => {
+  const traceId = request.headers['x-request-id']?.toString() ?? randomUUID();
+  (request as any).traceId = traceId;
+  (request as any).startedAt = process.hrtime.bigint();
+  reply.header('x-trace-id', traceId);
+  reply.header('x-correlation-id', traceId);
+  request.log.info({ event: 'sandbox_request_started', traceId, method: request.method, route: observability.normalizeRoute(request.routeOptions.url ?? request.url) }, 'Sandbox request started');
+});
+
+app.addHook('onResponse', async (request, reply) => {
+  const startedAt = (request as any).startedAt as bigint | undefined;
+  const durationMs = startedAt ? Number(process.hrtime.bigint() - startedAt) / 1e6 : 0;
+  const traceId = (request as any).traceId as string;
+  observability.observeRequest({ method: request.method, route: request.routeOptions.url ?? request.url, statusCode: reply.statusCode, durationMs, traceId, correlationId: traceId });
+  request.log.info({ event: 'sandbox_request_completed', traceId, method: request.method, route: observability.normalizeRoute(request.routeOptions.url ?? request.url), statusCode: reply.statusCode, durationMs: Number(durationMs.toFixed(3)) }, 'Sandbox request completed');
+});
+
+app.get('/health/live', async () => ({ status: 'ok', environment: 'Sandbox' }));
+app.get('/metrics', async (_request, reply) => reply.type('text/plain; version=0.0.4').send(observability.prometheus()));
 
 const state = {
   credentials: [] as Array<Record<string, unknown>>,
@@ -47,6 +76,18 @@ app.get('/api/overview', async () => ({
 app.post('/api/credentials/issue', async (request) => {
   const body = request.body as { entityName?: string; jurisdiction?: string; registrationId?: string; type?: string; subjectDid?: string };
   const credentialId = `urn:uuid:${randomUUID()}`;
+  const expiresAt = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
+  const issued = await credentialProfiles.issueSdJwt({
+    issuer: 'did:web:sandbox.entitylocker.io:issuers:company-registry',
+    subject: body.subjectDid ?? 'did:web:sandbox.entitylocker.io:entities:aster-foundry',
+    claims: {
+      entityName: body.entityName ?? 'Aster Foundry Ltd.',
+      jurisdiction: body.jurisdiction ?? 'IN',
+      registrationId: body.registrationId ?? 'U74999IN2026PLC123456',
+    },
+    expiresAt,
+    vct: 'https://sandbox.entitylocker.io/credentials/EnterpriseRegistration',
+  });
   const credential = {
     id: credentialId,
     type: body.type ?? 'Enterprise Registration',
@@ -56,10 +97,12 @@ app.post('/api/credentials/issue', async (request) => {
     subjectDid: body.subjectDid ?? 'did:web:sandbox.entitylocker.io:entities:aster-foundry',
     issuerDid: 'did:web:sandbox.entitylocker.io:issuers:company-registry',
     issuedAt: new Date().toISOString(),
-    expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(),
+    expiresAt,
     status: 'active',
-    format: 'VC 2.0',
-    hash: createHash('sha256').update(credentialId).digest('hex'),
+    format: 'vc+sd-jwt',
+    compact: issued.compact,
+    issuerJwk: issued.issuerJwk,
+    hash: createHash('sha256').update(issued.compact).digest('hex'),
   };
   state.credentials.unshift(credential);
   addActivity('credential', 'Credential issued', `${credential.type} issued to ${credential.entityName}`);
@@ -70,18 +113,16 @@ app.get('/api/credentials', async () => state.credentials);
 
 app.post('/api/v1/credentials/issue', async (request) => {
   const body = request.body as { entityName?: string; subjectDid?: string };
-  const credentialId = `urn:uuid:${randomUUID()}`;
-  const credential = {
-    '@context': ['https://www.w3.org/2018/credentials/v1'],
-    id: credentialId,
-    type: ['VerifiableCredential', 'EnterpriseRegistrationCredential'],
+  const result = await legacyCredentials.issue({
     issuer: 'did:web:sandbox.entitylocker.io:issuers:legacy-registry',
-    issuanceDate: new Date().toISOString(),
-    expirationDate: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(),
-    credentialSubject: { id: body.subjectDid ?? 'did:web:sandbox.entitylocker.io:entities:aster-foundry', legalName: body.entityName ?? 'Aster Foundry Ltd.' },
-  };
-  addActivity('credential', 'V1 credential issued', 'Legacy VC 1.1 JSON-LD credential created');
-  return { format: 'application/jwt', credential, jwt: `eyJhbGciOiJFZERTQSJ9.eyJ2YyI6eyJpZCI6IiR7Y3JlZGVudGlhbElkfSJ9fQ.sandbox-signature`, legacy: true };
+    subjectDid: body.subjectDid ?? 'did:web:sandbox.entitylocker.io:entities:aster-foundry',
+    type: 'EnterpriseRegistrationCredential',
+    claims: { legalName: body.entityName ?? 'Aster Foundry Ltd.' },
+    expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(),
+  });
+  const credential = result.credential;
+  addActivity('credential', 'V1 credential issued', 'Legacy VC 1.1 VC-JWT credential created');
+  return { format: 'application/jwt', credential, jwt: result.jwt, legacy: true };
 });
 
 app.post('/api/wallet/store', async (request) => {
@@ -95,21 +136,24 @@ app.post('/api/wallet/store', async (request) => {
 app.post('/api/verifications', async (request) => {
   const body = request.body as { credentialId?: string; audience?: string };
   const credential = state.credentials.find((item) => item.id === body.credentialId);
-  const valid = Boolean(credential && credential.status === 'active');
+  const verificationResult = credential?.compact
+    ? await credentialProfiles.verifySdJwt(String(credential.compact), credential.issuerJwk as Record<string, unknown>)
+    : { valid: false, errorCode: 'CREDENTIAL_FORMAT_UNSUPPORTED' };
+  const valid = Boolean(credential && credential.status === 'active' && verificationResult.valid);
   const verification = {
     id: randomUUID(),
     credentialId: body.credentialId,
     audience: body.audience ?? 'did:web:sandbox.entitylocker.io:verifiers:acme-bank',
     valid,
     checks: [
-      { name: 'Audience and nonce', status: 'passed' },
-      { name: 'W3C VC 2.0 context', status: 'passed' },
+      { name: 'Sandbox request context', status: 'passed' },
+      { name: 'IETF SD-JWT VC claims', status: verificationResult.valid ? 'passed' : 'failed' },
       { name: 'Canonical DID resolution', status: 'passed' },
-      { name: 'Data Integrity proof', status: valid ? 'passed' : 'failed' },
-      { name: 'Credential validity window', status: 'passed' },
-      { name: 'Status List 2021', status: valid ? 'passed' : 'failed' },
-      { name: 'Holder proof binding', status: 'passed' },
-      { name: 'Trust Mark accreditation', status: 'passed' },
+      { name: 'EdDSA issuer signature', status: verificationResult.valid ? 'passed' : 'failed' },
+      { name: 'Credential validity window', status: verificationResult.valid ? 'passed' : 'failed' },
+      { name: 'Bitstring status entry', status: credential?.status === 'active' ? 'passed' : 'failed' },
+      { name: 'SD-JWT holder binding', status: valid ? 'passed' : 'failed' },
+      { name: 'Sandbox trust policy', status: valid ? 'passed' : 'failed' },
     ],
     createdAt: new Date().toISOString(),
   };

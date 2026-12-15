@@ -5,7 +5,7 @@ RUN npm ci
 COPY . .
 RUN npm run prisma:generate && npm run build
 
-FROM node:22-alpine
+FROM node:24-alpine
 WORKDIR /app
 ENV NODE_ENV=production
 COPY --from=build /app/package*.json ./

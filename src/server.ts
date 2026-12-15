@@ -42,11 +42,12 @@ import { CertificateChainService } from './modules/vault-observability/services/
 import { V1CredentialService } from './modules/issuer-status/services/v1-credential.service.js';
 import { V1V2NegotiationService } from './modules/edge-gateway/services/v1-v2-negotiation.service.js';
 import { ImmutableAuditService } from './modules/vault-observability/services/immutable-audit.service.js';
-import { DgftAdapter } from './integrations/dgft/dgft-adapter.service.js';
+import { DgftAdapter, formatDidVerificationMethodId } from './integrations/dgft/dgft-adapter.service.js';
 import { DgftIntegrationService, DgftIntegrationError } from './integrations/dgft/dgft-integration.service.js';
 import { IntegrationAdapterRegistry } from './modules/external-integration-registry/services/integration-adapter.registry.js';
+import { PlatformObservabilityService } from './modules/vault-observability/services/platform-observability.service.js';
 
-const app = Fastify({ logger: true, requestIdHeader: 'x-request-id', requestIdLogLabel: 'traceId' });
+const app = Fastify({ logger: true, requestIdHeader: 'x-request-id' });
 await app.register(cors, { origin: false });
 await app.register(helmet);
 await app.register(sensible);
@@ -58,17 +59,27 @@ declare module 'fastify' {
   interface FastifyInstance { nonceGuard: NonceGuardService }
 }
 
-app.addHook('onRequest', async (request) => {
+const observability = new PlatformObservabilityService();
+
+app.addHook('onRequest', async (request, reply) => {
   request.traceId = request.headers['x-request-id']?.toString() ?? randomUUID();
+  reply.header('x-trace-id', request.traceId);
   (request as any).startedAt = process.hrtime.bigint();
-  requestMetrics.total += 1;
+  request.log.info({ event: 'http_request_started', traceId: request.traceId, method: request.method, route: observability.normalizeRoute(request.routeOptions.url ?? request.url), remoteAddress: request.ip }, 'HTTP request started');
+});
+
+app.addHook('onError', async (request, reply, error) => {
+  (request as any).errorCode = error instanceof Error ? error.message : 'INTERNAL_ERROR';
+  request.log.error({ event: 'http_request_error', traceId: request.traceId, method: request.method, route: observability.normalizeRoute(request.routeOptions.url ?? request.url), statusCode: reply.statusCode, errorCode: (request as any).errorCode, errorName: error.name }, 'HTTP request failed');
 });
 
 app.addHook('onResponse', async (request, reply) => {
   const startedAt = (request as any).startedAt as bigint | undefined;
-  if (startedAt) requestMetrics.latencyMsTotal += Number(process.hrtime.bigint() - startedAt) / 1e6;
-  const key = String(reply.statusCode);
-  requestMetrics.status.set(key, (requestMetrics.status.get(key) ?? 0) + 1);
+  const durationMs = startedAt ? Number(process.hrtime.bigint() - startedAt) / 1e6 : 0;
+  const correlationId = reply.getHeader('x-correlation-id')?.toString();
+  const errorCode = (request as any).errorCode;
+  observability.observeRequest({ method: request.method, route: request.routeOptions.url ?? request.url, statusCode: reply.statusCode, durationMs, traceId: request.traceId, correlationId, errorCode });
+  request.log.info({ event: 'http_request_completed', traceId: request.traceId, correlationId, method: request.method, route: observability.normalizeRoute(request.routeOptions.url ?? request.url), statusCode: reply.statusCode, durationMs: Number(durationMs.toFixed(3)), errorCode }, 'HTTP request completed');
 });
 
 const prismaAdapter = new PrismaPg({ connectionString: env.databaseUrl });
@@ -87,6 +98,17 @@ const nonceGuard = new NonceGuardService({
 
 app.decorate('nonceGuard', nonceGuard);
 await app.register(rabbitMqPlugin, { url: env.rabbitMqUrl });
+
+app.setErrorHandler(async (error, request, reply) => {
+  const correlationId = reply.getHeader('x-correlation-id')?.toString() ?? request.traceId;
+  reply.header('x-trace-id', request.traceId);
+  reply.header('x-correlation-id', correlationId);
+  const statusCode = reply.statusCode >= 400 ? reply.statusCode : 500;
+  const errorName = error instanceof Error ? error.name : 'UnknownError';
+  const errorCode = error instanceof Error ? error.message : 'INTERNAL_ERROR';
+  request.log.error({ event: 'unhandled_request_error', traceId: request.traceId, correlationId, method: request.method, route: observability.normalizeRoute(request.routeOptions.url ?? request.url), statusCode, errorName, errorCode }, 'Unhandled request error');
+  return reply.status(statusCode).send({ error: { code: error instanceof Error ? error.message : 'INTERNAL_ERROR', message: 'Request could not be completed.', retryable: statusCode >= 500, trace_id: request.traceId, correlation_id: correlationId } });
+});
 await app.register(authOidcPlugin, {
   issuer: env.oidcIssuer,
   audience: env.oidcAudience,
@@ -127,7 +149,6 @@ const cascadeRevocation = new CascadeRevocationService(prisma, (queue, event) =>
 const didResolver = new DidResolverService(redis);
 const credentialProfiles = new CredentialProfileService();
 const hybridPqKms = new HybridPqKmsService(env.kmsMasterKeyHex);
-const requestMetrics = { total: 0, status: new Map<string, number>(), latencyMsTotal: 0 };
 const credentialIssuance = new CredentialIssuanceService(prisma);
 
 async function verifyPresentationProof(vpToken: Record<string, unknown>): Promise<boolean> {
@@ -164,18 +185,8 @@ const immutableAudit = new ImmutableAuditService(prisma);
 
 
 app.get('/health/live', async () => ({ status: 'ok' }));
-app.get('/metrics', async (_request, reply) => {
-  const statusLines = [...requestMetrics.status.entries()].map(([status, count]) => `entitylocker_http_requests_total{status="${status}"} ${count}`).join('\n');
-  const averageLatency = requestMetrics.total ? requestMetrics.latencyMsTotal / requestMetrics.total : 0;
-  return reply.type('text/plain; version=0.0.4').send([
-    '# HELP entitylocker_http_requests_total Total HTTP requests.',
-    '# TYPE entitylocker_http_requests_total counter',
-    `entitylocker_http_requests_total ${requestMetrics.total}`,
-    statusLines,
-    '# HELP entitylocker_http_request_duration_ms_average Average request duration.',
-    '# TYPE entitylocker_http_request_duration_ms_average gauge',
-    `entitylocker_http_request_duration_ms_average ${averageLatency.toFixed(3)}`,
-  ].filter(Boolean).join('\n'));
+app.get('/metrics', { preHandler: app.authenticateToken }, async (_request, reply) => {
+  return reply.type('text/plain; version=0.0.4').send(observability.prometheus());
 });
 app.get('/v2/categories', async () => {
   return prisma.credentialCategory.findMany({ where: { status: 'ACTIVE' }, orderBy: { code: 'asc' } });
@@ -215,15 +226,20 @@ app.get('/v2/categories/:code/credentials', { preHandler: app.authenticateToken 
 function sendDgftError(reply: any, error: unknown, traceId: string) {
   if (error instanceof DgftIntegrationError) {
     reply.header('Retry-After', error.retryable ? '5' : '0');
+    reply.header('x-correlation-id', error.correlationId || traceId);
     return reply.status(error.httpStatus).send({ error: { code: error.code, message: error.message, retryable: error.retryable, correlation_id: error.correlationId || traceId } });
   }
   const correlationId = randomUUID();
+  reply.header('x-correlation-id', correlationId);
   return reply.status(503).send({ error: { code: 'TEMPORARILY_UNAVAILABLE', message: 'A DGFT dependency is temporarily unavailable.', retryable: true, correlation_id: correlationId } });
 }
 
 function requireWalletAttestation(request: any, reply: any): boolean {
   const attestation = typeof request.headers['x-dgft-wallet-attestation'] === 'string' ? request.headers['x-dgft-wallet-attestation'] : '';
-  if (!attestation) {
+  const compactJwt = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(attestation);
+  const pemAttestation = attestation.includes('BEGIN CERTIFICATE');
+  if (!compactJwt && !pemAttestation) {
+    reply.header('x-correlation-id', request.traceId);
     reply.status(401).send({ error: { code: 'WALLET_AUTHENTICATION_FAILED', message: 'Wallet attestation or mTLS identity is required.', retryable: false, correlation_id: request.traceId } });
     return false;
   }
@@ -268,7 +284,7 @@ app.get('/UAT_CP/iec/:iec/did.json', async (request, reply) => {
   if (!/^[A-Z0-9]{10,15}$/.test(normalizedIec)) return reply.status(404).send({ error: { code: 'TRANSACTION_NOT_FOUND', message: 'IEC DID was not found.', retryable: false, correlation_id: request.traceId } });
   const didId = `did:web:www.egtf.dgft.gov.in:UAT_CP:iec:${normalizedIec}`;
   const connection = await prisma.dgftWalletConnection.findFirst({ where: { iec: normalizedIec, status: 'CONNECTED', keyStatus: 'ACTIVE' }, orderBy: { completedAt: 'desc' } });
-  const verificationMethod = connection?.keyId && connection.publicKeyMultibase ? [{ id: `${didId}${connection.keyId}`, type: 'Ed25519VerificationKey2020', controller: didId, publicKeyMultibase: connection.publicKeyMultibase }] : [];
+  const verificationMethod = connection?.keyId && connection.publicKeyMultibase ? [{ id: formatDidVerificationMethodId(didId, connection.keyId), type: 'Ed25519VerificationKey2020', controller: didId, publicKeyMultibase: connection.publicKeyMultibase }] : [];
   return { '@context': ['https://www.w3.org/ns/did/v1'], id: didId, verificationMethod, authentication: verificationMethod.map((method) => method.id), assertionMethod: verificationMethod.map((method) => method.id) };
 });
 
@@ -342,12 +358,11 @@ app.get('/UAT_CP/btn/dia-issuance/:id/status', { preHandler: app.authenticateTok
 });
 
 app.get('/health/ready', async (_request, reply) => {
-  try {
-    await Promise.all([prisma.$queryRaw`SELECT 1`, redis.ping()]);
-    return { status: 'ready' };
-  } catch {
-    return reply.status(503).send({ status: 'not_ready' });
-  }
+  const checks: Record<string, 'ok' | 'degraded'> = { postgres: 'degraded', redis: 'degraded' };
+  try { await prisma.$queryRaw`SELECT 1`; checks.postgres = 'ok'; } catch {}
+  try { await redis.ping(); checks.redis = 'ok'; } catch {}
+  const ready = checks.postgres === 'ok' && checks.redis === 'ok';
+  return ready ? { status: 'ready', checks } : reply.status(503).send({ status: 'not_ready', checks });
 });
 app.post('/v1/credentials/issue', { preHandler: app.authenticateToken }, async (request, reply) => {
   const policy = request.headers['x-entitylocker-version-policy'];
@@ -394,7 +409,7 @@ app.post('/v1/presentations/verify', { preHandler: app.authenticateToken }, asyn
     errorCode: result.errorCode,
     traceSteps: [{ stepIndex: 1, stepName: 'W3C_VC_1_1_CONTEXT_CHECK', passed: result.valid, errorCode: result.errorCode }],
   });
-  return reply.status(result.valid ? 200 : 400).send({ protocol: 'OpenID4VCI-Draft8', ...result });
+  return reply.status(result.valid ? 200 : 400).send({ protocol_profile: 'entitylocker-legacy-vc11', ...result });
 });
 
 app.post('/v1/presentations/exchange', { preHandler: app.authenticateToken }, async (request, reply) => {
@@ -653,22 +668,7 @@ app.post('/v2/credentials/issue', { preHandler: app.authenticateToken }, async (
     return reply.status(409).send({ error: 'CONFLICT', code: 'CREDENTIAL_CONFIGURATION_NOT_ACTIVE' });
   }
   try {
-    const issued = await credentialIssuance.createOffer(body as { credentialConfigurationId: string; issuerDid: string; subjectDid: string; claims: Record<string, unknown>; expiresAt: string });
-    await prisma.issuedCredentialInstance.create({
-      data: {
-        credentialId: issued.credentialId,
-        credentialConfigurationId: body.credentialConfigurationId,
-        subjectIdentifier: body.subjectDid,
-        issuerIdentifier: body.issuerDid,
-        status: 'ACTIVE',
-        categoryId: body.categoryId,
-        tenantDid: body.tenantDid,
-        storageTier: 'HOT',
-        issuedAt: new Date(),
-        expiresAt: new Date(body.expiresAt),
-      },
-    });
-    return reply.status(201).send(issued);
+    await credentialIssuance.createOffer(body as { credentialConfigurationId: string; issuerDid: string; subjectDid: string; claims: Record<string, unknown>; expiresAt: string });
   } catch (error) {
     return reply.status(400).send({ error: 'ISSUANCE_FAILED', code: error instanceof Error ? error.message : 'UNKNOWN_ERROR' });
   }
@@ -713,6 +713,21 @@ app.post('/v2/federation/cascade-revoke', { preHandler: app.authenticateToken },
   }
   const result = await cascadeRevocation.executeCascadeRevocation({ rootSubjectIdentifier: body.rootSubjectIdentifier, authoritativeSource: body.authoritativeSource, reason: body.reason, traceId: request.traceId });
   return result;
+});
+
+app.get('/v2/status/lists/:shardId', async (request, reply) => {
+  const { shardId } = request.params as { shardId: string };
+  const shard = await prisma.statusListShard.findUnique({ where: { shardId } });
+  if (!shard) return reply.status(404).send({ error: 'NOT_FOUND', code: 'STATUS_LIST_NOT_FOUND' });
+  const statusCredential = shardedStatus.createStatusListCredential({
+    id: `https://entitylocker.example/v2/status/lists/${shard.shardId}`,
+    issuer: shard.credentialIssuer,
+    statusPurpose: 'revocation',
+    encodedList: shard.encodedBitstring,
+  });
+  reply.header('Cache-Control', 'public, max-age=300');
+  reply.header('Content-Type', 'application/json');
+  return reply.status(200).send(statusCredential);
 });
 
 app.post('/v2/status/revoke', { preHandler: app.authenticateToken }, async (request, reply) => {
